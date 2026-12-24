@@ -37,17 +37,20 @@ fn main() {
 ```
 
 ```
-cargo run --example hello          # Linux needs libgtk-3-dev
-cargo run --example kitchen_sink   # every widget
-cargo run --example file_manager   # dual-pane file manager
-cargo run-mac --example kitchen_sink   # Cocoa backend on GNUstep (Linux)
-cargo run-win --example kitchen_sink   # Win32 backend under wine (x86_64 Linux)
-cargo doc --open                   # tutorial + API
+cargo run --example hello             # Linux needs libgtk-3-dev
+cargo run --example kitchen_sink      # every widget
+cargo run --example file_manager      # dual-pane file manager
+cargo run --example activity_monitor  # live CPU/mem/net charts + virtual process table & tree
+cargo run --example gopher_gemini     # Gopher & Gemini browser with RichText & Canvas site-map
+cargo run --example sqlite_browser    # SQLite browser/editor with 50k-row virtual grid & histograms
+cargo run-mac --example kitchen_sink  # Cocoa backend on GNUstep (Linux)
+cargo run-win --example kitchen_sink  # Win32 backend under wine (x86_64 Linux)
+cargo doc --open                      # tutorial + API
 ```
 
 Containers: `VBox`, `HBox`, `Grid`, `GroupBox`, `Tabs`/`Page`, `Splitter`.
 
-Widgets: `Label`, `Button`, `CheckBox`, `RadioButton`, `TextInput`, `TextArea`, `ComboBox`, `ListBox`, `Slider`, `SpinBox`, `ProgressBar`, `Image`, `Table`, `Tree`, `Calendar`, `Menu`, `MenuBar`, `MenuItem`, `PopupMenu`, `message_box`, `FileDialog`, `Prompt`/`prompt`, modal windows (`Window::run_modal`), `Timer`. `ListBox` and `Table` can be multi-select.
+Widgets: `Label`, `Button`, `CheckBox`, `RadioButton`, `TextInput`, `TextArea`, `RichText`, `ComboBox`, `ListBox`, `Slider`, `SpinBox`, `ProgressBar`, `Image`, `Canvas`, `Table` (dense or virtualized via `set_data_source`), `Tree` (dense or lazy virtualized via `set_data_source`), `Calendar`, `Menu`, `MenuBar`, `MenuItem`, `PopupMenu`, `message_box`, `FileDialog`, `Prompt`/`prompt`, modal windows (`Window::run_modal`), `Timer`. `ListBox` and `Table` can be multi-select.
 
 ## Example screenshots
 

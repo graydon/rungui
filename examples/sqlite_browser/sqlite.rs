@@ -161,10 +161,7 @@ pub fn sql_literal(val: &str) -> String {
         "NULL".to_string()
     } else if let Ok(n) = val.parse::<i64>() {
         n.to_string()
-    } else if let Ok(f) = val.parse::<f64>()
-        && f.is_finite()
-        && !val.trim().is_empty()
-    {
+    } else if val.parse::<f64>().is_ok_and(f64::is_finite) && !val.trim().is_empty() {
         val.trim().to_string()
     } else {
         format!("'{}'", val.replace('\'', "''"))
@@ -936,12 +933,12 @@ impl Database {
     /// Open an in-memory demo database seeded with realistic tables, views,
     /// indexes, and 50,000 telemetry rows.
     pub fn open_demo() -> Self {
-        if let Ok(db) = SqliteDb::open(":memory:")
-            && db.seed_demo().is_ok()
-        {
-            return Self {
-                inner: Backend::Sqlite(db),
-            };
+        if let Ok(db) = SqliteDb::open(":memory:") {
+            if db.seed_demo().is_ok() {
+                return Self {
+                    inner: Backend::Sqlite(db),
+                };
+            }
         }
         Self {
             inner: Backend::Fallback(FallbackDb::new()),
@@ -1121,10 +1118,10 @@ impl Database {
 pub fn build_distribution(values: &[String]) -> ColumnDistribution {
     let mut nums = Vec::with_capacity(values.len());
     for v in values {
-        if let Ok(f) = v.trim().parse::<f64>()
-            && f.is_finite()
-        {
-            nums.push(f);
+        if let Ok(f) = v.trim().parse::<f64>() {
+            if f.is_finite() {
+                nums.push(f);
+            }
         }
     }
     if !nums.is_empty() && nums.len() * 10 >= values.len() * 8 {

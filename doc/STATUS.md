@@ -4,7 +4,7 @@
 and links here; `doc/DESIGN.md` describes the architecture and `doc/BUILDING.md` the build
 modes, neither tracks progress. Update this file whenever a backend, test count or gap changes.
 
-Last updated: 2026-10-08, after adding modal windows, `prompt`, `TextInput::on_activate`, `Window::on_cancel`, multi-select and `Calendar`.
+Last updated: 2026-12-24, after auditing core & backends and adding virtualized `Table`/`Tree`, portable `Canvas`, `RichText`, and three new complex examples (`activity_monitor`, `gopher_gemini`, `sqlite_browser`).
 
 ## Against INITIAL_PROMPT.md
 
@@ -35,18 +35,24 @@ exists. All widgets are implemented on GTK, Win32 and Cocoa.
   window min size, windows shrinking below their natural size, and keyboard use of the sash on Win32.
 - **Added after that, automated only** (`scripts/smoke-dialogs.sh` on GTK, wine and GNUstep, `tests/win32_native.rs`,
   the mock tests and the fuzzers): `Window::run_modal` and `Prompt`/`prompt`, `Window::on_cancel` (Escape),
-  `TextInput::on_activate` (Enter), multi-select for `ListBox` and `Table`, and the inline `Calendar`
-  (GtkCalendar / `SysMonthCal32` / `NSDatePicker` in calendar style).
+  `TextInput::on_activate` (Enter), multi-select for `ListBox` and `Table`, the inline `Calendar`
+  (GtkCalendar / `SysMonthCal32` / `NSDatePicker` in calendar style), **virtualized `Table` and `Tree`**
+  (`Table::set_data_source` over custom `GtkTreeModel` / `LVS_OWNERDATA` / `NSTableViewDataSource`;
+  `Tree::set_data_source` with lazy expand loading and collapse eviction), **portable `Canvas`**
+  (`GtkDrawingArea`+Cairo / double-buffered GDI / flipped `NSView`+`NSBezierPath` with `Painter` display lists
+  and pointer events), and **`RichText`** (`GtkTextView`+`GtkTextTag` / `Msftedit`/`Riched20` `CHARFORMAT2W` /
+  `NSTextView`+`NSAttributedString` with styled spans, `RichDoc`, and clickable links).
 - **Known platform differences:** the first Win32 Table column is always left-aligned (comctl32).
 
 ## How things are verified
 
-- `cargo test` (also `--features mock`): 129 core tests against the mock backend (seeded random-layout
-  fuzzing, Table/Tree reference models, a11y metadata, a re-entrancy matrix of every event kind
-  against hostile callbacks, API-surface and limit tests), 11 file-manager unit tests, 15
-  file-manager integration tests and 4 seeded random-operation tests on the mock backend (need
-  `--features mock`), 2 doctests. Line coverage of the shared code is about 97% (`cargo +nightly
-  llvm-cov --features mock`); the backends are covered by the scripts below (GTK about 88% of regions).
+- `cargo test` (also `--features mock`): 134 core tests against the mock backend (seeded random-layout
+  fuzzing, Table/Tree reference models, virtualized Table/Tree, Canvas & RichText, a11y metadata, a re-entrancy
+  matrix of every event kind against hostile callbacks, API-surface and limit tests), 12 file-manager unit tests,
+  16 file-manager integration tests, 9 unit tests across `activity_monitor`/`gopher_gemini`/`sqlite_browser`,
+  4 seeded random-operation tests on the mock backend (need `--features mock`), and 2 doctests. Line coverage
+  of the shared code is about 97% (`cargo +nightly llvm-cov --features mock`); the backends are covered by the
+  scripts below (GTK about 88% of regions).
 - `fuzz/` (see doc/BUILDING.md, "Quality tooling"): one byte-driven interpreter over the whole public
   API (hostile arguments, wrong-kind and dead handles, re-entrant and panicking callbacks) used by a
   libFuzzer target under AddressSanitizer (`cargo +nightly fuzz run api_mock --features mock`, 600k+
@@ -130,8 +136,12 @@ exists. All widgets are implemented on GTK, Win32 and Cocoa.
   1753 to 9999 (what `SysMonthCal32` supports). On GTK the control reports a change both for a day click and
   for the month arrows; on Win32 `MCN_SELCHANGE` only fires when the selection moves. `Date::today()` is
   the toolkit's local date. A UIA/MSAA role for the calendar is not set (MSAA has none).
-- **All platforms:** no custom drawing, rich text, caret/selection accessibility; RTL is a global
+- **All platforms:** no caret/selection accessibility; RTL is a global
   opt-in; `Window::set_position` is a request that Wayland and some WMs ignore.
+- **Canvas & RichText:** `Canvas` uses a portable retained `DrawCmd` display list (shapes, paths,
+  text, clip, RGBA images) rather than raw GPU/immediate pixel hooks; `RichText` is read-only and
+  span-based (not a rich-text editor); Win32 `RichText` loads `Msftedit.dll` (falling back to
+  `Riched20.dll`).
 - **Lint:** `cargo clippy --all-targets -- -D warnings` is clean in every mode.
 
 Release binary sizes, direct/transitive dependencies and file-manager screenshots for each backend
@@ -141,8 +151,8 @@ are in the README ("Binary size and linkage")
 
 1. Beyond the file manager, exercise the rest of the widget set on real Windows and macOS (the Win32 CI job exists, unrun); verify move/min-size/DPI and the
    MSAA overrides with Narrator/NVDA.
-2. Close the API gaps above, then a canvas/custom-draw widget and virtualised tables/trees. Possible
-   later: a colour dialog, a font type and font dialog, a date field with a drop-down, a spinner,
+2. Close the remaining API gaps above (key/focus events on tables, scroll-to-row, tree multi-select).
+   Possible later: a colour dialog, a font type and font dialog, a date field with a drop-down, a spinner,
    and moving the file manager's rename window onto `Prompt`.
 
 ## Workflow notes

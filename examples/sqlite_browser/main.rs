@@ -385,10 +385,10 @@ impl Ui {
         }
 
         self.chart_combo.set_items(&edit_refs);
-        if let Some(cc) = &chart_col
-            && let Some(pos) = obj_cols.iter().position(|c| c == cc)
-        {
-            self.chart_combo.set_selected(Some(pos));
+        if let Some(cc) = &chart_col {
+            if let Some(pos) = obj_cols.iter().position(|c| c == cc) {
+                self.chart_combo.set_selected(Some(pos));
+            }
         }
 
         self.update_grid_banner();

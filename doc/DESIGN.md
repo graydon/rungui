@@ -202,9 +202,9 @@ applies the step, the clamping, the RTL mirroring and `on_move`, exactly as for 
 
 ## Known limits
 
-Design-level non-goals: no custom drawing/canvas, multi-monitor API, virtualised (million-row)
-tables/trees, or radio-group keyboard navigation beyond what the toolkit offers. Current gaps and
-progress are tracked in `doc/STATUS.md`.
+Design-level non-goals: multi-monitor API, GPU/shader canvas pipelines, rich-text editing, or
+radio-group keyboard navigation beyond what the toolkit offers. Current gaps and progress are
+tracked in `doc/STATUS.md`.
 
 ## Modal windows, prompt, multi-select and the calendar
 
@@ -229,3 +229,31 @@ the selection through `insert_row`/`remove_row`.
 
 **Calendar.** `Kind::Calendar`, state `Date`, `Prop::Date`, `Event::DateChanged`. `Backend::today()` gives the
 local date for the initial value (UTC from `SystemTime` when a backend cannot).
+
+## Virtualized Table/Tree, Canvas, and RichText
+
+**Virtualized Table (`Table::set_data_source`).** Instead of pushing `Prop::Rows`, virtual tables push
+`Prop::VirtualRows(count)` (capped at `MAX_VIRTUAL_ROWS`) and backends pull visible cells on demand
+through `core::virtual_table_cell(id, row, col)`. The provider callback is temporarily moved out of the
+registry and invoked inside `catch_unwind` with no borrows held, so re-entrant or panicking providers
+are safe. Backends use native O(1)-memory virtualization: a custom `GObject` (`RunguiVirtualModel`
+implementing `GtkTreeModelIface` with fixed-height mode) on GTK3, `LVS_OWNERDATA` + `LVN_GETDISPINFOW`
+on Win32, and native `NSTableViewDataSource` on Cocoa/GNUstep.
+
+**Lazy Virtual Tree (`Tree::set_data_source`).** Applications supply a child provider
+`FnMut(Option<TreeNodeId>) -> Vec<VirtualTreeItem>` keyed by stable `u64` IDs. The core loads root items
+and lazily fetches children when a node is expanded, automatically evicting descendants when a node is
+collapsed so memory stays proportional to expanded nodes.
+
+**Portable Canvas (`Kind::Canvas`).** A retained-display-list 2D drawing surface (`DrawCmd`, `Painter`)
+with sanitized finite coordinates, bounded command/point/clip counts, size-aware `on_paint(painter, w, h)`
+(flushed cleanly outside native paint frames whenever dirty or resized), and `on_mouse_down`/`up`/`move`
+callbacks. Backends replay `Prop::Canvas(&[DrawCmd])` using Cairo (`GtkDrawingArea`), double-buffered GDI
+(`RunguiCanvas` HWND), and `NSBezierPath`/`NSColor`/`NSString`/`NSImage` (flipped `RunguiCanvas` NSView).
+
+**RichText (`Kind::RichText`).** A scrollable, selectable, read-only formatted document viewer driven by
+`TextSpan`/`TextStyle` (and `RichDoc` builder) supporting foreground/background colors, bold, italic,
+underline, strikethrough, monospace, relative font scale, soft wrap toggle, incremental `append_spans`,
+scroll control, and clickable hyperlinks (`on_link`). Implemented via `GtkTextView` + `GtkTextTag` on GTK3,
+`Msftedit.dll`/`Riched20.dll` (`CHARFORMAT2W` + `EN_LINK`) on Win32, and `NSTextView` + `NSAttributedString`
+on Cocoa/GNUstep.
