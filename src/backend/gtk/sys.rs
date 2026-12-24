@@ -14,12 +14,12 @@ pub struct Req {
     pub h: c_int,
 }
 
-/// GtkTextIter is 80 bytes; over-allocate.
+/// GtkTextIter is 80 bytes; over-allocate to 128 bytes on both 32- and 64-bit targets.
 #[repr(C)]
-pub struct TextIter([P; 16]);
+pub struct TextIter([u64; 16]);
 impl TextIter {
     pub fn new() -> TextIter {
-        TextIter([NULL; 16])
+        TextIter([0; 16])
     }
 }
 
@@ -28,6 +28,12 @@ pub struct GList {
     pub data: P,
     pub next: *mut GList,
     pub prev: *mut GList,
+}
+
+#[repr(C)]
+pub struct GSList {
+    pub data: P,
+    pub next: *mut GSList,
 }
 
 #[repr(C)]
@@ -134,8 +140,8 @@ pub const HINT_MIN_SIZE: c_int = 1 << 1;
 pub const WRAP_NONE: c_int = 0;
 pub const WRAP_WORD_CHAR: c_int = 3;
 
-pub const G_TYPE_STRING: c_ulong = 64;
-pub const G_TYPE_UINT64: c_ulong = 40;
+pub const G_TYPE_STRING: c_ulong = 16 << 2;
+pub const G_TYPE_UINT64: c_ulong = 10 << 2;
 
 pub type TreeForeachFn = unsafe extern "C" fn(P, P, *mut TreeIter, P) -> c_int;
 
@@ -146,11 +152,21 @@ pub type SourceFn = unsafe extern "C" fn(P) -> c_int;
 pub const WINDOW_TOPLEVEL: c_int = 0;
 pub const ORIENT_H: c_int = 0;
 pub const ORIENT_V: c_int = 1;
-pub const ALIGN_START: c_int = 1;
 pub const SHADOW_IN: c_int = 1;
 pub const POLICY_AUTOMATIC: c_int = 1;
 pub const POLICY_EXTERNAL: c_int = 3;
 pub const SHADOW_NONE: c_int = 0;
+pub const SELECTION_SINGLE: c_int = 1;
+pub const SELECTION_MULTIPLE: c_int = 3;
+pub const TREE_COL_FIXED: c_int = 2;
+pub const SORT_ASCENDING: c_int = 0;
+pub const SORT_DESCENDING: c_int = 1;
+pub const DIALOG_MODAL: c_int = 1;
+pub const BUTTONS_NONE: c_int = 0;
+pub const GRAVITY_NORTH_WEST: c_int = 1;
+pub const COLORSPACE_RGB: c_int = 0;
+pub const BUTTON_PRIMARY: c_uint = 1;
+pub const BUTTON_SECONDARY: c_uint = 3;
 // GdkEventMask bits
 pub const EV_POINTER_MOTION: c_int = 1 << 2;
 pub const EV_BUTTON_MOTION: c_int = 1 << 4;
@@ -159,19 +175,29 @@ pub const EV_BUTTON_RELEASE: c_int = 1 << 9;
 pub const EV_KEY_PRESS: c_int = 1 << 10;
 pub const EV_ENTER_NOTIFY: c_int = 1 << 12;
 pub const EV_BUTTON1_MASK: c_uint = 1 << 8;
-// GDK_KEY_* keyvals (plain and keypad arrows, Home, End)
+// GDK_KEY_* keyvals
+pub const KEY_SPACE: c_uint = 0x0020;
+pub const KEY_BACKSPACE: c_uint = 0xff08;
+pub const KEY_TAB: c_uint = 0xff09;
+pub const KEY_RETURN: c_uint = 0xff0d;
+pub const KEY_ESCAPE: c_uint = 0xff1b;
 pub const KEY_HOME: c_uint = 0xff50;
 pub const KEY_LEFT: c_uint = 0xff51;
 pub const KEY_UP: c_uint = 0xff52;
 pub const KEY_RIGHT: c_uint = 0xff53;
 pub const KEY_DOWN: c_uint = 0xff54;
+pub const KEY_PAGE_UP: c_uint = 0xff55;
+pub const KEY_PAGE_DOWN: c_uint = 0xff56;
 pub const KEY_END: c_uint = 0xff57;
+pub const KEY_INSERT: c_uint = 0xff63;
 pub const KEY_KP_HOME: c_uint = 0xff95;
 pub const KEY_KP_LEFT: c_uint = 0xff96;
 pub const KEY_KP_UP: c_uint = 0xff97;
 pub const KEY_KP_RIGHT: c_uint = 0xff98;
 pub const KEY_KP_DOWN: c_uint = 0xff99;
 pub const KEY_KP_END: c_uint = 0xff9c;
+pub const KEY_F1: c_uint = 0xffbe;
+pub const KEY_DELETE: c_uint = 0xffff;
 // GConnectFlags
 pub const CONNECT_AFTER: c_int = 1;
 // AtkRole values used
@@ -187,7 +213,6 @@ pub const ATK_ROLE_PANEL: c_int = 38;
 pub const ATK_ROLE_LABEL: c_int = 28;
 pub const ATK_ROLE_IMAGE: c_int = 26;
 pub const ACCEL_VISIBLE: c_int = 1;
-pub const KEY_ESCAPE: c_uint = 0xff1b;
 pub const WIN_POS_CENTER_ON_PARENT: c_int = 4;
 pub const MOD_SHIFT: c_uint = 1;
 pub const MOD_CTRL: c_uint = 4;
@@ -217,7 +242,7 @@ unsafe extern "C" {
     pub fn g_source_remove(id: c_uint) -> c_int;
     pub fn g_free(p: P);
     pub fn g_list_free(l: *mut GList);
-    pub fn g_slist_free(l: *mut GList);
+    pub fn g_slist_free(l: *mut GSList);
     pub fn g_object_unref(o: P);
     pub fn g_object_ref(o: P) -> P;
     pub fn g_object_ref_sink(o: P) -> P;
@@ -502,7 +527,7 @@ unsafe extern "C" {
     pub fn gtk_file_chooser_set_current_folder(c: P, f: *const c_char) -> c_int;
     pub fn gtk_file_chooser_set_current_name(c: P, f: *const c_char);
     pub fn gtk_file_chooser_add_filter(c: P, f: P);
-    pub fn gtk_file_chooser_get_filenames(c: P) -> *mut GList;
+    pub fn gtk_file_chooser_get_filenames(c: P) -> *mut GSList;
     pub fn gtk_file_filter_new() -> P;
     pub fn gtk_file_filter_set_name(f: P, n: *const c_char);
     pub fn gtk_file_filter_add_pattern(f: P, p: *const c_char);

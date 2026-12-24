@@ -54,13 +54,32 @@ struct W {
     date: u32,
 }
 
+/// Sentinel terminating GLib/GTK varargs property/column lists.
+const END_ARGS: c_int = -1;
+/// Column indices in a Tree's 2-column `GtkTreeStore`.
+const TREE_COL_TEXT: c_int = 0;
+const TREE_COL_NODE: c_int = 1;
+/// Indeterminate ProgressBar pulse interval (ms).
+const PULSE_MS: c_uint = 100;
+/// Maximum queued GTK events drained after a popup menu closes.
+const POPUP_DRAIN_LIMIT: u32 = 20;
+/// Bit packing for table column header click user-data: `(widget_id << 16) | col_index`.
+const COL_CLICK_SHIFT: u32 = 16;
+const COL_CLICK_MASK: u64 = (1 << COL_CLICK_SHIFT) - 1;
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum ChromeKind {
+    GroupBox = 0,
+    Tabs = 1,
+}
+
 thread_local! {
     static WIDGETS: RefCell<HashMap<WidgetId, W>> = RefCell::new(HashMap::new());
     static GUARD: Cell<u32> = const { Cell::new(0) };
     static TIMERS: RefCell<HashMap<u64, c_uint>> = RefCell::new(HashMap::new());
     static PULSES: RefCell<HashMap<WidgetId, c_uint>> = RefCell::new(HashMap::new());
     static RESIZE_PENDING: RefCell<HashSet<WidgetId>> = RefCell::new(HashSet::new());
-    static CHROME: RefCell<HashMap<u8, Size>> = RefCell::new(HashMap::new());
+    static CHROME: RefCell<[Option<Size>; 2]> = const { RefCell::new([None, None]) };
     /// Nesting depth of `run_modal` loops, and whether `quit` was asked for while inside one.
     static MODAL_DEPTH: Cell<u32> = const { Cell::new(0) };
     static QUIT_ASKED: Cell<bool> = const { Cell::new(false) };
@@ -91,7 +110,8 @@ fn suppressed() -> bool {
     GUARD.with(|g| g.get() > 0)
 }
 fn cs(s: &str) -> CString {
-    CString::new(s.replace('\0', "")).unwrap_or_default()
+    CString::new(s)
+        .unwrap_or_else(|_| CString::new(s.replace('\0', "")).unwrap_or_default())
 }
 unsafe fn from_c(p: *const c_char) -> String {
     if p.is_null() {
@@ -106,32 +126,100 @@ fn data(id: WidgetId) -> P {
 fn wid(d: P) -> WidgetId {
     WidgetId(d as usize as u64)
 }
-fn connect_raw(obj: P, sig: &'static [u8], f: *const (), d: P) {
-    unsafe {
-        let cb: Callback = std::mem::transmute::<*const (), Callback>(f);
-        g_signal_connect_data(obj, sig.as_ptr() as *const c_char, cb, d, NULL, 0);
-    }
-}
-fn connect(obj: P, sig: &'static [u8], f: *const (), id: WidgetId) {
+fn connect_flags(obj: P, sig: &'static [u8], f: *const (), d: P, flags: c_int) -> c_ulong {
     debug_assert!(sig.ends_with(&[0]));
     unsafe {
         let cb: Callback = std::mem::transmute::<*const (), Callback>(f);
-        g_signal_connect_data(obj, sig.as_ptr() as *const c_char, cb, data(id), NULL, 0);
+        g_signal_connect_data(obj, sig.as_ptr() as *const c_char, cb, d, NULL, flags)
     }
+}
+fn connect_raw(obj: P, sig: &'static [u8], f: *const (), d: P) -> c_ulong {
+    connect_flags(obj, sig, f, d, 0)
+}
+fn connect(obj: P, sig: &'static [u8], f: *const (), id: WidgetId) {
+    connect_flags(obj, sig, f, data(id), 0);
 }
 /// Like [`connect`], but the handler runs after the widget's own (e.g. to draw over its child).
 fn connect_after(obj: P, sig: &'static [u8], f: *const (), id: WidgetId) {
-    debug_assert!(sig.ends_with(&[0]));
+    connect_flags(obj, sig, f, data(id), CONNECT_AFTER);
+}
+/// Iterate a `GList`, calling `f` for each `data` pointer, then free the list container.
+unsafe fn for_each_glist(list: *mut GList, mut f: impl FnMut(P)) {
     unsafe {
-        let cb: Callback = std::mem::transmute::<*const (), Callback>(f);
-        g_signal_connect_data(
-            obj,
-            sig.as_ptr() as *const c_char,
-            cb,
-            data(id),
-            NULL,
-            CONNECT_AFTER,
-        );
+        let mut cur = list;
+        while !cur.is_null() {
+            f((*cur).data);
+            cur = (*cur).next;
+        }
+        g_list_free(list);
+    }
+}
+/// Iterate a `GSList`, calling `f` for each `data` pointer, then free the list container.
+unsafe fn for_each_gslist(list: *mut GSList, mut f: impl FnMut(P)) {
+    unsafe {
+        let mut cur = list;
+        while !cur.is_null() {
+            f((*cur).data);
+            cur = (*cur).next;
+        }
+        g_slist_free(list);
+    }
+}
+/// Read the full text of a `GtkTextBuffer`.
+unsafe fn buffer_text(buf: P) -> String {
+    let (mut a, mut z) = (TextIter::new(), TextIter::new());
+    unsafe {
+        gtk_text_buffer_get_start_iter(buf, &mut a);
+        gtk_text_buffer_get_end_iter(buf, &mut z);
+        let p = gtk_text_buffer_get_text(buf, &a, &z, 1);
+        let s = from_c(p);
+        g_free(p as P);
+        s
+    }
+}
+/// Detach a `GtkTreeView`'s model during bulk mutations so the view does not react row-by-row.
+unsafe fn with_detached_model(tv: P, f: impl FnOnce(P)) {
+    unsafe {
+        let store = gtk_tree_view_get_model(tv);
+        if store.is_null() {
+            return;
+        }
+        g_object_ref(store);
+        gtk_tree_view_set_model(tv, NULL);
+        f(store);
+        gtk_tree_view_set_model(tv, store);
+        g_object_unref(store);
+    }
+}
+/// Resolve `parent` (a window or any widget inside one) to its toplevel `GtkWindow*`, or `NULL`.
+fn parent_window_ptr(parent: Option<WidgetId>) -> P {
+    parent
+        .and_then(get)
+        .and_then(|p| p.win)
+        .and_then(get)
+        .map_or(NULL, |w| w.w)
+}
+/// Natural height of a window's menu bar, or 0 if it has none.
+unsafe fn menubar_height(w: &W) -> i32 {
+    if w.menubar.is_null() {
+        return 0;
+    }
+    let (mut min, mut nat) = (Req::default(), Req::default());
+    unsafe { gtk_widget_get_preferred_size(w.menubar, &mut min, &mut nat) };
+    nat.h.max(0)
+}
+/// Select row `idx` in a flat `GtkTreeView` (and optionally scroll to it).
+unsafe fn select_flat_row(tv: P, selw: P, idx: usize, scroll: bool) {
+    let Ok(i) = c_int::try_from(idx) else { return };
+    unsafe {
+        let path = gtk_tree_path_new_from_indices(i, END_ARGS);
+        if !path.is_null() {
+            gtk_tree_selection_select_path(selw, path);
+            if scroll {
+                gtk_tree_view_scroll_to_cell(tv, path, NULL, 0, 0.0, 0.0);
+            }
+            gtk_tree_path_free(path);
+        }
     }
 }
 fn emit(id: WidgetId, ev: Event) {
@@ -172,11 +260,12 @@ fn pack_date(y: c_uint, m: c_uint, d: c_uint) -> u32 {
 }
 unsafe extern "C" fn h_calendar_changed(c: P, d: P) {
     let id = wid(d);
+    let Some(w) = get(id) else { return };
     let (mut y, mut m, mut day) = (0, 0, 0);
     unsafe { gtk_calendar_get_date(c, &mut y, &mut m, &mut day) };
     let packed = pack_date(y, m + 1, day);
     // the month arrows report a month change and a day change for one user action
-    if get(id).is_some_and(|w| w.date == packed) || suppressed() {
+    if w.date == packed || suppressed() {
         return;
     }
     upd(id, |w| w.date = packed);
@@ -185,16 +274,7 @@ unsafe extern "C" fn h_calendar_changed(c: P, d: P) {
     }
 }
 unsafe extern "C" fn h_buffer_changed(b: P, d: P) {
-    let (mut a, mut z) = (TextIter::new(), TextIter::new());
-    let t = unsafe {
-        gtk_text_buffer_get_start_iter(b, &mut a);
-        gtk_text_buffer_get_end_iter(b, &mut z);
-        let p = gtk_text_buffer_get_text(b, &a, &z, 1);
-        let s = from_c(p);
-        g_free(p as P);
-        s
-    };
-    emit(wid(d), Event::Text(t));
+    emit(wid(d), Event::Text(unsafe { buffer_text(b) }));
 }
 unsafe extern "C" fn h_value_changed(w: P, d: P) {
     let id = wid(d);
@@ -283,14 +363,10 @@ unsafe fn selected_rows(sel: P) -> Vec<usize> {
         let mut model = NULL;
         let list = gtk_tree_selection_get_selected_rows(sel, &mut model);
         let mut rows = vec![];
-        let mut cur = list;
-        while !cur.is_null() {
-            let path = (*cur).data;
+        for_each_glist(list, |path| {
             rows.extend(first_index(path));
             gtk_tree_path_free(path);
-            cur = (*cur).next;
-        }
-        g_list_free(list);
+        });
         rows.sort_unstable();
         rows.dedup();
         rows
@@ -298,7 +374,7 @@ unsafe fn selected_rows(sel: P) -> Vec<usize> {
 }
 unsafe fn tree_node(model: P, it: &mut TreeIter) -> u64 {
     let mut n: u64 = 0;
-    unsafe { gtk_tree_model_get(model, it, 1 as c_int, &mut n as *mut u64, -1 as c_int) };
+    unsafe { gtk_tree_model_get(model, it, TREE_COL_NODE, &mut n as *mut u64, END_ARGS) };
     n
 }
 /// The first (for a flat table: the only) index of a tree path, if it has one.
@@ -328,6 +404,9 @@ unsafe extern "C" fn h_tv_activated(tv: P, path: P, _col: P, d: P) {
     unsafe {
         if w.kind == Kind::Tree {
             let model = gtk_tree_view_get_model(tv);
+            if model.is_null() {
+                return;
+            }
             let mut it = TreeIter::new();
             if gtk_tree_model_get_iter(model, &mut it, path) != 0 {
                 let n = tree_node(model, &mut it);
@@ -343,8 +422,8 @@ unsafe extern "C" fn h_tv_activated(tv: P, path: P, _col: P, d: P) {
 unsafe extern "C" fn h_col_clicked(_col: P, d: P) {
     let v = d as usize as u64;
     emit(
-        WidgetId(v >> 16),
-        Event::ColumnClicked((v & 0xffff) as usize),
+        WidgetId(v >> COL_CLICK_SHIFT),
+        Event::ColumnClicked((v & COL_CLICK_MASK) as usize),
     );
 }
 unsafe extern "C" fn h_row_expanded(tv: P, it: *mut TreeIter, _path: P, d: P) {
@@ -357,11 +436,17 @@ unsafe fn tree_expand_event(tv: P, it: *mut TreeIter, d: P, open: bool) {
     if suppressed() {
         return;
     }
-    let node = unsafe { tree_node(gtk_tree_view_get_model(tv), &mut *it) };
+    let model = unsafe { gtk_tree_view_get_model(tv) };
+    if model.is_null() {
+        return;
+    }
+    let node = unsafe { tree_node(model, &mut *it) };
     if node != 0 {
         // Deferred: the app typically replaces the rows (lazy loading) in response.
         let b = Box::into_raw(Box::new((wid(d), node, open)));
-        unsafe { g_idle_add(tree_expand_idle, b as P) };
+        if unsafe { g_idle_add(tree_expand_idle, b as P) } == 0 {
+            drop(unsafe { Box::from_raw(b) });
+        }
     }
 }
 unsafe extern "C" fn tree_expand_idle(d: P) -> c_int {
@@ -374,14 +459,18 @@ unsafe extern "C" fn tree_expand_idle(d: P) -> c_int {
 /// Window-client coordinates of a root-relative point.
 unsafe fn client_xy(win: &W, root_x: f64, root_y: f64) -> (i32, i32) {
     unsafe {
+        let gdk_win = gtk_widget_get_window(win.w);
+        if gdk_win.is_null() {
+            return (0, 0);
+        }
         let (mut ox, mut oy) = (0, 0);
-        gdk_window_get_origin(gtk_widget_get_window(win.w), &mut ox, &mut oy);
+        gdk_window_get_origin(gdk_win, &mut ox, &mut oy);
         let (mut cx, mut cy) = (0, 0);
         gtk_widget_translate_coordinates(
             win.w,
             win.inner,
-            root_x as i32 - ox,
-            root_y as i32 - oy,
+            (root_x as i32).saturating_sub(ox),
+            (root_y as i32).saturating_sub(oy),
             &mut cx,
             &mut cy,
         );
@@ -391,7 +480,7 @@ unsafe fn client_xy(win: &W, root_x: f64, root_y: f64) -> (i32, i32) {
 unsafe extern "C" fn h_button_press(_w: P, ev: *const EventButton, d: P) -> c_int {
     let id = wid(d);
     let ev = unsafe { &*ev };
-    if ev.ty != 4 || ev.button != 3 || suppressed() {
+    if ev.ty != EV_TYPE_BUTTON_PRESS || ev.button != BUTTON_SECONDARY || suppressed() {
         return 0;
     }
     let Some(win) = get(id).and_then(|w| w.win).and_then(get) else {
@@ -406,7 +495,7 @@ unsafe extern "C" fn h_button_press(_w: P, ev: *const EventButton, d: P) -> c_in
 unsafe extern "C" fn h_sash_press(widget: P, ev: *const EventButton, d: P) -> c_int {
     let id = wid(d);
     let ev = unsafe { &*ev };
-    if ev.ty != 4 || ev.button != 1 {
+    if ev.ty != EV_TYPE_BUTTON_PRESS || ev.button != BUTTON_PRIMARY {
         return 0;
     }
     let Some(w) = get(id) else { return 0 };
@@ -435,7 +524,7 @@ unsafe extern "C" fn h_sash_motion(_w: P, ev: *const EventMotion, d: P) -> c_int
 }
 unsafe extern "C" fn h_sash_release(_w: P, ev: *const EventButton, d: P) -> c_int {
     let ev = unsafe { &*ev };
-    if ev.button != 1 {
+    if ev.button != BUTTON_PRIMARY {
         return 0;
     }
     upd(wid(d), |w| w.drag = None);
@@ -643,25 +732,25 @@ fn keyval(key: &str) -> c_uint {
     let k = key.to_ascii_uppercase();
     if let Some(n) = k.strip_prefix('F').and_then(|n| n.parse::<c_uint>().ok()) {
         if (1..=35).contains(&n) {
-            return 0xffbe + n - 1;
+            return KEY_F1 + n - 1;
         }
     }
     match k.as_str() {
-        "ENTER" | "RETURN" => 0xff0d,
-        "ESC" | "ESCAPE" => 0xff1b,
-        "DEL" | "DELETE" => 0xffff,
-        "TAB" => 0xff09,
-        "SPACE" => 0x20,
-        "BACKSPACE" => 0xff08,
-        "INSERT" | "INS" => 0xff63,
-        "HOME" => 0xff50,
-        "END" => 0xff57,
-        "PAGEUP" | "PGUP" => 0xff55,
-        "PAGEDOWN" | "PGDN" => 0xff56,
-        "LEFT" => 0xff51,
-        "UP" => 0xff52,
-        "RIGHT" => 0xff53,
-        "DOWN" => 0xff54,
+        "ENTER" | "RETURN" => KEY_RETURN,
+        "ESC" | "ESCAPE" => KEY_ESCAPE,
+        "DEL" | "DELETE" => KEY_DELETE,
+        "TAB" => KEY_TAB,
+        "SPACE" => KEY_SPACE,
+        "BACKSPACE" => KEY_BACKSPACE,
+        "INSERT" | "INS" => KEY_INSERT,
+        "HOME" => KEY_HOME,
+        "END" => KEY_END,
+        "PAGEUP" | "PGUP" => KEY_PAGE_UP,
+        "PAGEDOWN" | "PGDN" => KEY_PAGE_DOWN,
+        "LEFT" => KEY_LEFT,
+        "UP" => KEY_UP,
+        "RIGHT" => KEY_RIGHT,
+        "DOWN" => KEY_DOWN,
         _ => 0,
     }
 }
@@ -692,16 +781,11 @@ fn apply_window_size(w: &W) {
         return;
     }
     unsafe {
-        let mut mb = 0;
-        if !w.menubar.is_null() {
-            let (mut min, mut nat) = (Req::default(), Req::default());
-            gtk_widget_get_preferred_size(w.menubar, &mut min, &mut nat);
-            mb = nat.h;
-        }
+        let mb = menubar_height(w);
         if !w.resizable {
             gtk_widget_set_size_request(w.view, cw, ch);
         }
-        gtk_window_resize(w.w, cw, ch + mb);
+        gtk_window_resize(w.w, cw, ch.saturating_add(mb));
     }
 }
 
@@ -768,14 +852,34 @@ impl Trigger {
             if ev.is_null() {
                 return Trigger(NULL);
             }
-            let win =
-                window.unwrap_or_else(|| gdk_screen_get_root_window(gdk_screen_get_default()));
+            let win = window.unwrap_or_else(|| {
+                let scr = gdk_screen_get_default();
+                if scr.is_null() {
+                    NULL
+                } else {
+                    gdk_screen_get_root_window(scr)
+                }
+            });
             let e = ev as *mut EventButton;
-            (*e).window = g_object_ref(win); // gdk_event_free drops this reference
+            if !win.is_null() {
+                (*e).window = g_object_ref(win); // gdk_event_free drops this reference
+            }
             (*e).send_event = 1;
-            (*e).button = POPUP_BUTTON;
-            let seat = gdk_display_get_default_seat(gdk_display_get_default());
-            gdk_event_set_device(ev, gdk_seat_get_pointer(seat));
+            (*e).button = BUTTON_SECONDARY;
+            let disp = gdk_display_get_default();
+            let seat = if disp.is_null() {
+                NULL
+            } else {
+                gdk_display_get_default_seat(disp)
+            };
+            let ptr = if seat.is_null() {
+                NULL
+            } else {
+                gdk_seat_get_pointer(seat)
+            };
+            if !ptr.is_null() {
+                gdk_event_set_device(ev, ptr);
+            }
             Trigger(ev)
         }
     }
@@ -789,9 +893,8 @@ impl Drop for Trigger {
     }
 }
 
-/// GDK_BUTTON_PRESS, and the right button a context menu is conventionally opened with.
+/// GDK_BUTTON_PRESS event type.
 const EV_TYPE_BUTTON_PRESS: c_int = 4;
-const POPUP_BUTTON: c_uint = 3;
 
 /// Response codes of the buttons of a message box (any distinct, non-GTK-reserved values).
 const RESP_OK: c_int = 1;
@@ -802,13 +905,9 @@ const RESP_NO: c_int = 4;
 /// Show the pages of a notebook that was hidden when they were added (see `Kind::Page` creation).
 unsafe fn show_pages(notebook: P) {
     unsafe {
-        let list = gtk_container_get_children(notebook);
-        let mut l = list;
-        while !l.is_null() {
-            gtk_widget_show((*l).data);
-            l = (*l).next;
-        }
-        g_list_free(list);
+        for_each_glist(gtk_container_get_children(notebook), |child| {
+            gtk_widget_show(child);
+        });
     }
 }
 
@@ -842,16 +941,23 @@ unsafe fn min_request(widget: P) -> (i32, i32) {
     (min.w, min.h)
 }
 
-/// Border/header size of a GroupBox (key 0) or Tabs (key 1): allocate a real, unmapped toplevel
+/// Border/header size of a GroupBox or Tabs: allocate a real, unmapped toplevel
 /// once and compare outer and inner allocations (CSS-dependent, so measured, not guessed).
-fn measure_chrome(key: u8) -> Size {
-    if let Some(s) = CHROME.with(|c| c.borrow().get(&key).copied()) {
+fn measure_chrome(kind: ChromeKind) -> Size {
+    let idx = kind as usize;
+    if let Some(s) = CHROME.with(|c| c.borrow()[idx]) {
         return s;
     }
+    const PROBE_SIZE: Rectangle = Rectangle {
+        x: 0,
+        y: 0,
+        w: 400,
+        h: 300,
+    };
     let s = unsafe {
         let win = gtk_window_new(WINDOW_TOPLEVEL);
         let page = gtk_fixed_new();
-        let outer = if key == 0 {
+        let outer = if kind == ChromeKind::GroupBox {
             let f = gtk_frame_new(c"Xg".as_ptr());
             gtk_container_add(f, page);
             f
@@ -865,13 +971,7 @@ fn measure_chrome(key: u8) -> Size {
         gtk_container_add(win, outer);
         gtk_widget_show_all(win);
         gtk_widget_realize(win);
-        let r = Rectangle {
-            x: 0,
-            y: 0,
-            w: 400,
-            h: 300,
-        };
-        gtk_widget_size_allocate(win, &r);
+        gtk_widget_size_allocate(win, &PROBE_SIZE);
         let s = Size::new(
             gtk_widget_get_allocated_width(outer) - gtk_widget_get_allocated_width(page),
             gtk_widget_get_allocated_height(outer) - gtk_widget_get_allocated_height(page),
@@ -879,7 +979,7 @@ fn measure_chrome(key: u8) -> Size {
         gtk_widget_destroy(win);
         s
     };
-    CHROME.with(|c| c.borrow_mut().insert(key, s));
+    CHROME.with(|c| c.borrow_mut()[idx] = Some(s));
     s
 }
 
@@ -961,28 +1061,38 @@ impl Backend for Gtk {
     }
 
     fn run_modal(window: WidgetId, parent: Option<WidgetId>) {
-        let Some(w) = get(window) else { return };
+        let Some(w) = get(window).filter(|w| w.kind == Kind::Window) else {
+            return;
+        };
+        struct ModalGuard;
+        impl Drop for ModalGuard {
+            fn drop(&mut self) {
+                let depth = MODAL_DEPTH.with(|d| {
+                    let n = d.get().saturating_sub(1);
+                    d.set(n);
+                    n
+                });
+                if depth == 0 {
+                    QUIT_ASKED.with(|q| q.set(false));
+                }
+            }
+        }
         unsafe {
-            if let Some(p) = parent.and_then(get) {
-                gtk_window_set_transient_for(w.w, p.w);
+            let pw = parent_window_ptr(parent);
+            if !pw.is_null() {
+                gtk_window_set_transient_for(w.w, pw);
                 gtk_window_set_position(w.w, WIN_POS_CENTER_ON_PARENT);
             }
             gtk_window_set_modal(w.w, 1);
             gtk_window_present(w.w);
         }
-        MODAL_DEPTH.with(|d| d.set(d.get() + 1));
+        MODAL_DEPTH.with(|d| d.set(d.get().saturating_add(1)));
+        let _guard = ModalGuard;
         // re-read the widget each turn: callbacks may hide or destroy it
         while !QUIT_ASKED.with(|q| q.get())
             && get(window).is_some_and(|w| unsafe { gtk_widget_get_visible(w.w) } != 0)
         {
             unsafe { gtk_main_iteration_do(1) };
-        }
-        let depth = MODAL_DEPTH.with(|d| {
-            d.set(d.get() - 1);
-            d.get()
-        });
-        if depth == 0 {
-            QUIT_ASKED.with(|q| q.set(false));
         }
         if let Some(w) = get(window) {
             unsafe {
@@ -1086,8 +1196,8 @@ impl Backend for Gtk {
 
     fn chrome(id: WidgetId) -> Size {
         match get(id).map(|w| w.kind) {
-            Some(Kind::GroupBox) => measure_chrome(0),
-            Some(Kind::Tabs) => measure_chrome(1),
+            Some(Kind::GroupBox) => measure_chrome(ChromeKind::GroupBox),
+            Some(Kind::Tabs) => measure_chrome(ChromeKind::Tabs),
             _ => Size::default(),
         }
     }
@@ -1098,16 +1208,21 @@ impl Backend for Gtk {
 
     fn message_box(parent: Option<WidgetId>, spec: &MessageSpec) -> Answer {
         unsafe {
-            let pw = parent
-                .and_then(get)
-                .map_or(NULL, |p| p.win.and_then(get).map_or(NULL, |w| w.w));
+            let pw = parent_window_ptr(parent);
             let ty = match spec.kind {
                 MessageKind::Info => MSG_INFO,
                 MessageKind::Warning => MSG_WARNING,
                 MessageKind::Error => MSG_ERROR,
                 MessageKind::Question => MSG_QUESTION,
             };
-            let d = gtk_message_dialog_new(pw, 1, ty, 0, c"%s".as_ptr(), cs(&spec.text).as_ptr());
+            let d = gtk_message_dialog_new(
+                pw,
+                DIALOG_MODAL,
+                ty,
+                BUTTONS_NONE,
+                c"%s".as_ptr(),
+                cs(&spec.text).as_ptr(),
+            );
             if d.is_null() {
                 return Answer::Cancel;
             }
@@ -1149,9 +1264,7 @@ impl Backend for Gtk {
 
     fn file_dialog(parent: Option<WidgetId>, spec: &FileSpec) -> Vec<String> {
         unsafe {
-            let pw = parent
-                .and_then(get)
-                .map_or(NULL, |p| p.win.and_then(get).map_or(NULL, |w| w.w));
+            let pw = parent_window_ptr(parent);
             let (action, accept): (c_int, &CStr) = match spec.mode {
                 FileMode::Open | FileMode::OpenMany => (FC_OPEN, c"Open"),
                 FileMode::Save => (FC_SAVE, c"Save"),
@@ -1182,35 +1295,14 @@ impl Backend for Gtk {
                 spec.mode,
                 FileMode::Open | FileMode::OpenMany | FileMode::Save
             ) {
-                for (label, exts) in &spec.filters {
-                    let f = gtk_file_filter_new();
-                    gtk_file_filter_set_name(f, cs(label).as_ptr());
-                    for e in exts {
-                        let e = e.trim_start_matches(['*', '.']);
-                        if e.is_empty() {
-                            gtk_file_filter_add_pattern(f, c"*".as_ptr());
-                            continue;
-                        }
-                        for pat in [
-                            format!("*.{}", e.to_lowercase()),
-                            format!("*.{}", e.to_uppercase()),
-                        ] {
-                            gtk_file_filter_add_pattern(f, cs(&pat).as_ptr());
-                        }
-                    }
-                    gtk_file_chooser_add_filter(d, f);
-                }
+                add_file_filters(d, &spec.filters);
             }
             let mut out = vec![];
             if gtk_dialog_run(d) == RESPONSE_ACCEPT {
-                let list = gtk_file_chooser_get_filenames(d);
-                let mut l = list;
-                while !l.is_null() {
-                    out.push(from_c((*l).data as *const c_char));
-                    g_free((*l).data);
-                    l = (*l).next;
-                }
-                g_slist_free(list);
+                for_each_gslist(gtk_file_chooser_get_filenames(d), |p| {
+                    out.push(from_c(p as *const c_char));
+                    g_free(p);
+                });
             }
             gtk_widget_destroy(d);
             out
@@ -1223,6 +1315,8 @@ impl Backend for Gtk {
             return;
         }
         unsafe {
+            // Keep the menu alive across the nested loop in case an item callback destroys it.
+            g_object_ref(m.w);
             gtk_widget_show_all(m.w);
             let parent = parent_window.and_then(get);
             // an unrealized window has no GdkWindow to anchor the menu to
@@ -1240,31 +1334,31 @@ impl Backend for Gtk {
                         w: 1,
                         h: 1,
                     };
-                    gtk_menu_popup_at_rect(m.w, gdk_win, &r, 1, 1, trigger.0);
+                    gtk_menu_popup_at_rect(
+                        m.w,
+                        gdk_win,
+                        &r,
+                        GRAVITY_NORTH_WEST,
+                        GRAVITY_NORTH_WEST,
+                        trigger.0,
+                    );
                 }
                 _ => gtk_menu_popup_at_pointer(m.w, trigger.0),
             }
-            if gtk_widget_get_visible(m.w) == 0 {
-                return;
+            if gtk_widget_get_visible(m.w) != 0 {
+                let lp = g_main_loop_new(NULL, 0);
+                let h = connect_raw(m.w, b"deactivate\0", h_menu_deactivate as *const (), lp);
+                g_main_loop_run(lp);
+                g_signal_handler_disconnect(m.w, h);
+                g_main_loop_unref(lp);
+                // let a pending item activation be delivered before returning
+                let mut n = 0;
+                while gtk_events_pending() != 0 && n < POPUP_DRAIN_LIMIT {
+                    gtk_main_iteration_do(0);
+                    n += 1;
+                }
             }
-            let lp = g_main_loop_new(NULL, 0);
-            let h = g_signal_connect_data(
-                m.w,
-                c"deactivate".as_ptr(),
-                std::mem::transmute::<*const (), Callback>(h_menu_deactivate as *const ()),
-                lp,
-                NULL,
-                0,
-            );
-            g_main_loop_run(lp);
-            g_signal_handler_disconnect(m.w, h);
-            g_main_loop_unref(lp);
-            // let a pending item activation be delivered before returning
-            let mut n = 0;
-            while gtk_events_pending() != 0 && n < 20 {
-                gtk_main_iteration_do(0);
-                n += 1;
-            }
+            g_object_unref(m.w);
         }
     }
 
@@ -1304,6 +1398,29 @@ impl Backend for Gtk {
     }
 }
 
+unsafe fn add_file_filters(dialog: P, filters: &[(String, Vec<String>)]) {
+    unsafe {
+        for (label, exts) in filters {
+            let f = gtk_file_filter_new();
+            gtk_file_filter_set_name(f, cs(label).as_ptr());
+            for e in exts {
+                let e = e.trim_start_matches(['*', '.']);
+                if e.is_empty() {
+                    gtk_file_filter_add_pattern(f, c"*".as_ptr());
+                    continue;
+                }
+                for pat in [
+                    format!("*.{}", e.to_lowercase()),
+                    format!("*.{}", e.to_uppercase()),
+                ] {
+                    gtk_file_filter_add_pattern(f, cs(&pat).as_ptr());
+                }
+            }
+            gtk_file_chooser_add_filter(dialog, f);
+        }
+    }
+}
+
 unsafe fn create_inner(
     id: WidgetId,
     kind: Kind,
@@ -1313,6 +1430,7 @@ unsafe fn create_inner(
 ) -> Result<()> {
     unsafe {
         let mut w = blank(kind, NULL, parent, win);
+        let mut needs_put = kind != Kind::Window;
         match kind {
             Kind::Window => build_window(id, &mut w),
             Kind::Label => build_label(&mut w),
@@ -1323,55 +1441,26 @@ unsafe fn create_inner(
             Kind::ComboBox => build_combo(id, &mut w),
             Kind::ListBox => build_list(id, &mut w),
             Kind::Table | Kind::Tree => build_tree_view(id, kind, &mut w),
+            Kind::Slider => build_slider(id, &mut w),
+            Kind::Calendar => build_calendar(id, &mut w),
+            Kind::ProgressBar => w.w = gtk_progress_bar_new(),
+            Kind::SpinBox => build_spin(id, &mut w),
+            Kind::Tabs => build_tabs(id, &mut w),
+            Kind::GroupBox => build_group(&mut w),
+            Kind::Image => w.w = gtk_image_new(),
+            Kind::Sash => build_sash(id, &mut w),
             Kind::PopupMenu => {
                 let m = gtk_menu_new();
                 w.w = m;
                 w.inner = m;
-                WIDGETS.with(|m| m.borrow_mut().insert(id, w));
-                return Ok(());
+                needs_put = false;
             }
-            Kind::Slider => build_slider(id, &mut w),
-            Kind::Calendar => {
-                let c = gtk_calendar_new();
-                connect(c, b"day-selected\0", h_calendar_changed as *const (), id);
-                connect(c, b"month-changed\0", h_calendar_changed as *const (), id);
-                focus_hooks(c, id);
-                ctx_hooks(c, id);
-                w.w = c;
-            }
-            Kind::ProgressBar => w.w = gtk_progress_bar_new(),
-            Kind::SpinBox => build_spin(id, &mut w),
-            Kind::Tabs => build_tabs(id, &mut w),
             Kind::Page => {
-                let page = gtk_fixed_new();
-                let nb = pw.map_or(NULL, |p| p.w);
-                // GTK 3 raises a critical when a notebook that is hidden while it gets a visible
-                // page is later shown in a mapped window: show the page only once the notebook is
-                // (and `show_pages` does it when the notebook is shown later)
-                if gtk_widget_get_visible(nb) != 0 {
-                    gtk_widget_show(page);
-                }
-                gtk_notebook_append_page(nb, page, NULL);
-                w.w = page;
-                w.inner = page;
-                WIDGETS.with(|m| m.borrow_mut().insert(id, w));
-                return Ok(());
+                build_page(pw, &mut w);
+                needs_put = false;
             }
-            Kind::GroupBox => build_group(&mut w),
-            Kind::Image => w.w = gtk_image_new(),
-            Kind::Sash => build_sash(id, &mut w),
             Kind::MenuBar => {
-                let bar = gtk_menu_bar_new();
-                let (Some(pid), Some(p)) = (parent, pw.filter(|p| p.kind == Kind::Window)) else {
-                    gtk_widget_destroy(bar); // never added to anything: release the floating ref
-                    return Err(Error::InvalidHandle);
-                };
-                gtk_box_pack_start(p.outer, bar, 0, 0, 0);
-                gtk_box_reorder_child(p.outer, bar, 0);
-                gtk_widget_show(bar);
-                w.w = bar;
-                w.inner = bar;
-                upd(pid, |p| p.menubar = bar);
+                let pid = build_menu_bar(parent, pw, &mut w)?;
                 WIDGETS.with(|m| m.borrow_mut().insert(id, w));
                 if let Some(p) = get(pid) {
                     apply_window_size(&p);
@@ -1379,40 +1468,16 @@ unsafe fn create_inner(
                 return Ok(());
             }
             Kind::Menu => {
-                let item = gtk_menu_item_new();
-                let sub = gtk_menu_new();
-                gtk_menu_item_set_submenu(item, sub);
-                gtk_menu_shell_append(pw.map_or(NULL, |p| p.inner), item);
-                gtk_widget_show(item);
-                w.w = item;
-                w.inner = sub;
-                WIDGETS.with(|m| m.borrow_mut().insert(id, w));
-                return Ok(());
+                build_menu(pw, &mut w);
+                needs_put = false;
             }
             Kind::MenuItem | Kind::CheckMenuItem | Kind::MenuSeparator => {
-                let item = match kind {
-                    Kind::MenuItem => {
-                        let i = gtk_menu_item_new();
-                        connect(i, b"activate\0", h_clicked as *const (), id);
-                        i
-                    }
-                    Kind::CheckMenuItem => {
-                        let i = gtk_check_menu_item_new();
-                        connect(i, b"toggled\0", h_menu_toggled as *const (), id);
-                        i
-                    }
-                    _ => gtk_separator_menu_item_new(),
-                };
-                gtk_menu_shell_append(pw.map_or(NULL, |p| p.inner), item);
-                gtk_widget_show(item);
-                w.w = item;
-                w.inner = item;
-                WIDGETS.with(|m| m.borrow_mut().insert(id, w));
-                return Ok(());
+                build_menu_item(id, kind, pw, &mut w);
+                needs_put = false;
             }
             _ => return Err(Error::Unsupported),
         }
-        if kind != Kind::Window {
+        if needs_put {
             let Some(p) = pw else {
                 gtk_widget_destroy(w.w); // never added to anything: release the floating ref
                 return Err(Error::InvalidHandle);
@@ -1464,7 +1529,7 @@ unsafe fn set_inner(id: WidgetId, w: &W, prop: &Prop) {
 }
 
 /// `Prop::Text`.
-unsafe fn set_text(w: &W, t: &&str) {
+unsafe fn set_text(w: &W, t: &str) {
     unsafe {
         let c = cs(t);
         match w.kind {
@@ -1476,19 +1541,13 @@ unsafe fn set_text(w: &W, t: &&str) {
                 gtk_button_set_label(w.w, m.as_ptr())
             }
             Kind::TextInput | Kind::PasswordInput => {
-                if from_c(gtk_entry_get_text(w.w)) != *t {
+                if from_c(gtk_entry_get_text(w.w)) != t {
                     gtk_entry_set_text(w.w, c.as_ptr());
                 }
             }
             Kind::TextArea => {
                 let buf = gtk_text_view_get_buffer(w.inner);
-                let (mut a, mut z) = (TextIter::new(), TextIter::new());
-                gtk_text_buffer_get_start_iter(buf, &mut a);
-                gtk_text_buffer_get_end_iter(buf, &mut z);
-                let p = gtk_text_buffer_get_text(buf, &a, &z, 1);
-                let cur = from_c(p);
-                g_free(p as P);
-                if cur != *t {
+                if buffer_text(buf) != t {
                     gtk_text_buffer_set_text(buf, c.as_ptr(), -1);
                 }
             }
@@ -1509,7 +1568,7 @@ unsafe fn set_text(w: &W, t: &&str) {
 }
 
 /// `Prop::Tooltip`.
-unsafe fn set_tooltip(w: &W, t: &&str) {
+unsafe fn set_tooltip(w: &W, t: &str) {
     unsafe {
         // the CString must outlive the call: a temporary in an `else` block tail would not
         let c = cs(t);
@@ -1525,7 +1584,7 @@ unsafe fn set_tooltip(w: &W, t: &&str) {
 }
 
 /// `Prop::Placeholder`.
-unsafe fn set_placeholder(w: &W, t: &&str) {
+unsafe fn set_placeholder(w: &W, t: &str) {
     unsafe {
         if matches!(w.kind, Kind::TextInput | Kind::PasswordInput) {
             gtk_entry_set_placeholder_text(w.w, cs(t).as_ptr());
@@ -1596,7 +1655,7 @@ unsafe fn set_range(w: &W, min: f64, max: f64, step: f64) {
 }
 
 /// `Prop::Items`.
-unsafe fn set_items(w: &W, items: &&[String]) {
+unsafe fn set_items(w: &W, items: &[String]) {
     unsafe {
         match w.kind {
             Kind::ComboBox => {
@@ -1607,21 +1666,14 @@ unsafe fn set_items(w: &W, items: &&[String]) {
             }
             Kind::ListBox => {
                 // fill the store while the view is detached (the view reacts to every row)
-                let tv = w.inner;
-                let store = gtk_tree_view_get_model(tv);
-                if store.is_null() {
-                    return;
-                }
-                g_object_ref(store);
-                gtk_tree_view_set_model(tv, NULL);
-                gtk_list_store_clear(store);
-                for it in items.iter() {
-                    let mut iter = TreeIter::new();
-                    gtk_list_store_append(store, &mut iter);
-                    gtk_list_store_set(store, &mut iter, 0 as c_int, cs(it).as_ptr(), -1 as c_int);
-                }
-                gtk_tree_view_set_model(tv, store);
-                g_object_unref(store);
+                with_detached_model(w.inner, |store| {
+                    gtk_list_store_clear(store);
+                    for it in items.iter() {
+                        let mut iter = TreeIter::new();
+                        gtk_list_store_append(store, &mut iter);
+                        gtk_list_store_set(store, &mut iter, 0 as c_int, cs(it).as_ptr(), END_ARGS);
+                    }
+                });
             }
             _ => {}
         }
@@ -1632,21 +1684,19 @@ unsafe fn set_items(w: &W, items: &&[String]) {
 unsafe fn set_selected(w: &W, sel: Option<usize>) {
     unsafe {
         match w.kind {
-            Kind::ComboBox => gtk_combo_box_set_active(w.w, sel.map_or(-1, |i| i as c_int)),
+            Kind::ComboBox => {
+                let idx = sel.and_then(|i| c_int::try_from(i).ok()).unwrap_or(-1);
+                gtk_combo_box_set_active(w.w, idx);
+            }
             Kind::Tabs => {
-                if let Some(i) = sel {
-                    gtk_notebook_set_current_page(w.w, i as c_int);
+                if let Some(i) = sel.and_then(|i| c_int::try_from(i).ok()) {
+                    gtk_notebook_set_current_page(w.w, i);
                 }
             }
             Kind::Table | Kind::ListBox => {
                 let selw = gtk_tree_view_get_selection(w.inner);
                 match sel {
-                    Some(i) => {
-                        let path = gtk_tree_path_new_from_indices(i as c_int, -1 as c_int);
-                        gtk_tree_selection_select_path(selw, path);
-                        gtk_tree_view_scroll_to_cell(w.inner, path, NULL, 0, 0.0, 0.0);
-                        gtk_tree_path_free(path);
-                    }
+                    Some(i) => select_flat_row(w.inner, selw, i, true),
                     None => gtk_tree_selection_unselect_all(selw),
                 }
             }
@@ -1661,9 +1711,12 @@ unsafe fn set_multi_select(id: WidgetId, w: &W, on: bool) {
         return;
     }
     upd(id, |x| x.multi = on);
-    unsafe {
-        gtk_tree_selection_set_mode(gtk_tree_view_get_selection(w.inner), if on { 3 } else { 1 })
+    let mode = if on {
+        SELECTION_MULTIPLE
+    } else {
+        SELECTION_SINGLE
     };
+    unsafe { gtk_tree_selection_set_mode(gtk_tree_view_get_selection(w.inner), mode) };
 }
 
 /// `Prop::Selection`.
@@ -1674,24 +1727,23 @@ unsafe fn set_selection(w: &W, rows: &[usize]) {
     unsafe {
         let selw = gtk_tree_view_get_selection(w.inner);
         gtk_tree_selection_unselect_all(selw);
-        for (n, i) in rows.iter().enumerate() {
-            let path = gtk_tree_path_new_from_indices(*i as c_int, -1 as c_int);
-            gtk_tree_selection_select_path(selw, path);
-            if n == 0 {
-                gtk_tree_view_scroll_to_cell(w.inner, path, NULL, 0, 0.0, 0.0);
-            }
-            gtk_tree_path_free(path);
+        for (n, &i) in rows.iter().enumerate() {
+            select_flat_row(w.inner, selw, i, n == 0);
         }
     }
 }
 
 /// `Prop::Date`.
 unsafe fn set_date(id: WidgetId, w: &W, d: &Date) {
-    upd(id, |x| x.date = pack_date(d.year as c_uint, d.month, d.day));
+    if !d.is_valid() {
+        return;
+    }
+    let y = d.year as c_uint;
+    upd(id, |x| x.date = pack_date(y, d.month, d.day));
     unsafe {
         // the day first would be clamped into the old month: go to day 1, then month, then day
         gtk_calendar_select_day(w.w, 1);
-        gtk_calendar_select_month(w.w, d.month - 1, d.year as c_uint);
+        gtk_calendar_select_month(w.w, d.month - 1, y);
         gtk_calendar_select_day(w.w, d.day);
     }
 }
@@ -1832,8 +1884,10 @@ unsafe fn set_indeterminate(id: WidgetId, w: &W, on: bool) {
         }
         let have = PULSES.with(|p| p.borrow().contains_key(&id));
         if on && !have {
-            let src = g_timeout_add(100, pulse_cb, data(id));
-            PULSES.with(|p| p.borrow_mut().insert(id, src));
+            let src = g_timeout_add(PULSE_MS, pulse_cb, data(id));
+            if src != 0 {
+                PULSES.with(|p| p.borrow_mut().insert(id, src));
+            }
         } else if !on && have {
             if let Some(src) = PULSES.with(|p| p.borrow_mut().remove(&id)) {
                 g_source_remove(src);
@@ -1881,15 +1935,10 @@ unsafe fn set_position(id: WidgetId, w: &W, x: i32, y: i32) {
 unsafe fn set_min_size(w: &W, m: &Size) {
     unsafe {
         // hints apply to the whole content (menu bar + client area); -1 = unset
-        let mut mb = 0;
-        if !w.menubar.is_null() {
-            let (mut min, mut nat) = (Req::default(), Req::default());
-            gtk_widget_get_preferred_size(w.menubar, &mut min, &mut nat);
-            mb = nat.h;
-        }
+        let mb = menubar_height(w);
         let g = Geometry {
             min_width: if m.w > 0 { m.w } else { -1 },
-            min_height: if m.h > 0 { m.h + mb } else { -1 },
+            min_height: if m.h > 0 { m.h.saturating_add(mb) } else { -1 },
             ..Default::default()
         };
         gtk_window_set_geometry_hints(w.w, NULL, &g, HINT_MIN_SIZE);
@@ -1914,7 +1963,7 @@ unsafe fn set_resizable(id: WidgetId, w: &W, r: bool) {
 }
 
 /// `Prop::Columns`.
-unsafe fn set_columns(id: WidgetId, w: &W, cols: &&[Column]) {
+unsafe fn set_columns(id: WidgetId, w: &W, cols: &[Column]) {
     unsafe {
         let tv = w.inner;
         let n = cols.len().max(1);
@@ -1922,13 +1971,9 @@ unsafe fn set_columns(id: WidgetId, w: &W, cols: &&[Column]) {
         let store = gtk_list_store_newv(n as c_int, types.as_mut_ptr());
         gtk_tree_view_set_model(tv, store);
         g_object_unref(store);
-        let list = gtk_tree_view_get_columns(tv);
-        let mut l = list;
-        while !l.is_null() {
-            gtk_tree_view_remove_column(tv, (*l).data);
-            l = (*l).next;
-        }
-        g_list_free(list);
+        for_each_glist(gtk_tree_view_get_columns(tv), |col| {
+            gtk_tree_view_remove_column(tv, col);
+        });
         for (i, c) in cols.iter().enumerate() {
             let col = gtk_tree_view_column_new();
             gtk_tree_view_column_set_title(col, cs(&c.title).as_ptr());
@@ -1948,10 +1993,10 @@ unsafe fn set_columns(id: WidgetId, w: &W, cols: &&[Column]) {
             gtk_tree_view_column_add_attribute(col, r, c"text".as_ptr(), i as c_int);
             gtk_tree_view_column_set_alignment(col, xalign);
             gtk_tree_view_column_set_resizable(col, 1);
-            gtk_tree_view_column_set_sizing(col, 2);
+            gtk_tree_view_column_set_sizing(col, TREE_COL_FIXED);
             gtk_tree_view_column_set_fixed_width(col, c.width.max(MIN_COLUMN_WIDTH));
             gtk_tree_view_column_set_clickable(col, 1);
-            let tok = ((id.0 << 16) | (i as u64 & 0xffff)) as usize as P;
+            let tok = ((id.0 << COL_CLICK_SHIFT) | (i as u64 & COL_CLICK_MASK)) as usize as P;
             connect_raw(col, b"clicked\0", h_col_clicked as *const (), tok);
             gtk_tree_view_append_column(tv, col);
         }
@@ -1960,26 +2005,19 @@ unsafe fn set_columns(id: WidgetId, w: &W, cols: &&[Column]) {
 }
 
 /// `Prop::Rows`.
-unsafe fn set_rows(w: &W, rows: &&[Vec<String>]) {
+unsafe fn set_rows(w: &W, rows: &[Vec<String>]) {
     unsafe {
-        let tv = w.inner;
-        let store = gtk_tree_view_get_model(tv);
-        if store.is_null() {
-            return;
-        }
-        let ncols = gtk_tree_model_get_n_columns(store) as usize;
-        g_object_ref(store);
-        gtk_tree_view_set_model(tv, NULL);
-        gtk_list_store_clear(store);
-        for row in rows.iter() {
-            let mut it = TreeIter::new();
-            gtk_list_store_append(store, &mut it);
-            for (c, cell) in row.iter().take(ncols).enumerate() {
-                gtk_list_store_set(store, &mut it, c as c_int, cs(cell).as_ptr(), -1 as c_int);
+        with_detached_model(w.inner, |store| {
+            let ncols = usize::try_from(gtk_tree_model_get_n_columns(store)).unwrap_or(0);
+            gtk_list_store_clear(store);
+            for row in rows.iter() {
+                let mut it = TreeIter::new();
+                gtk_list_store_append(store, &mut it);
+                for (c, cell) in row.iter().take(ncols).enumerate() {
+                    gtk_list_store_set(store, &mut it, c as c_int, cs(cell).as_ptr(), END_ARGS);
+                }
             }
-        }
-        gtk_tree_view_set_model(tv, store);
-        g_object_unref(store);
+        });
     }
 }
 
@@ -1987,13 +2025,18 @@ unsafe fn set_rows(w: &W, rows: &&[Vec<String>]) {
 unsafe fn set_cell(w: &W, row: usize, col: usize, text: &str) {
     unsafe {
         let store = gtk_tree_view_get_model(w.inner);
-        if store.is_null() || col >= gtk_tree_model_get_n_columns(store) as usize {
+        let ncols = if store.is_null() {
+            0
+        } else {
+            usize::try_from(gtk_tree_model_get_n_columns(store)).unwrap_or(0)
+        };
+        if store.is_null() || col >= ncols {
             return;
         }
         let mut it = TreeIter::new();
         if let Ok(n) = c_int::try_from(row) {
             if gtk_tree_model_iter_nth_child(store, &mut it, NULL as *mut TreeIter, n) != 0 {
-                gtk_list_store_set(store, &mut it, col as c_int, cs(text).as_ptr(), -1 as c_int);
+                gtk_list_store_set(store, &mut it, col as c_int, cs(text).as_ptr(), END_ARGS);
             }
         }
     }
@@ -2011,7 +2054,10 @@ unsafe fn set_sort_indicator(w: &W, si: &Option<(usize, bool)>) {
             match si {
                 Some((c, asc)) if *c == i as usize => {
                     gtk_tree_view_column_set_sort_indicator(col, 1);
-                    gtk_tree_view_column_set_sort_order(col, if *asc { 0 } else { 1 });
+                    gtk_tree_view_column_set_sort_order(
+                        col,
+                        if *asc { SORT_ASCENDING } else { SORT_DESCENDING },
+                    );
                 }
                 _ => gtk_tree_view_column_set_sort_indicator(col, 0),
             }
@@ -2020,75 +2066,79 @@ unsafe fn set_sort_indicator(w: &W, si: &Option<(usize, bool)>) {
     }
 }
 
+/// Build `(roots, children_per_row)` adjacency lists from a pre-order `TreeRow` slice.
+fn tree_children(rows: &[TreeRow]) -> (Vec<usize>, Vec<Vec<usize>>) {
+    let mut kids: Vec<Vec<usize>> = vec![vec![]; rows.len()];
+    let mut roots: Vec<usize> = vec![];
+    let mut stack: Vec<usize> = vec![];
+    for (i, r) in rows.iter().enumerate() {
+        stack.truncate((r.depth as usize).min(stack.len()));
+        match stack.last() {
+            Some(p) => kids[*p].push(i),
+            None => roots.push(i),
+        }
+        stack.push(i);
+    }
+    (roots, kids)
+}
+
 /// `Prop::TreeRows`.
-unsafe fn set_tree_rows(w: &W, rows: &&[TreeRow]) {
+unsafe fn set_tree_rows(w: &W, rows: &[TreeRow]) {
     unsafe {
         let tv = w.inner;
+        let (roots, kids) = tree_children(rows);
+        let mut iters: Vec<TreeIter> = vec![TreeIter::new(); rows.len()];
+        // Fill the store while the view is detached (otherwise the view reacts to every row), and
+        // insert each node's children last-to-first with `prepend`: `append` walks the sibling
+        // list, which makes a node with thousands of children quadratic.
+        with_detached_model(tv, |store| {
+            gtk_tree_store_clear(store);
+            let mut todo: Vec<(usize, Option<usize>)> = roots.iter().map(|r| (*r, None)).collect();
+            while let Some((row, parent)) = todo.pop() {
+                let r = &rows[row];
+                let parent_iter =
+                    parent.map_or(std::ptr::null_mut(), |p| &mut iters[p] as *mut TreeIter);
+                let mut it = TreeIter::new();
+                gtk_tree_store_prepend(store, &mut it, parent_iter);
+                gtk_tree_store_set(
+                    store,
+                    &mut it,
+                    TREE_COL_TEXT,
+                    cs(&r.text).as_ptr(),
+                    TREE_COL_NODE,
+                    r.node,
+                    END_ARGS,
+                );
+                if r.has_children && kids[row].is_empty() {
+                    // placeholder child so lazily loaded nodes show an expander
+                    let mut d = TreeIter::new();
+                    gtk_tree_store_append(store, &mut d, &mut it);
+                    gtk_tree_store_set(
+                        store,
+                        &mut d,
+                        TREE_COL_TEXT,
+                        c"".as_ptr(),
+                        TREE_COL_NODE,
+                        0u64,
+                        END_ARGS,
+                    );
+                }
+                iters[row] = it;
+                todo.extend(kids[row].iter().map(|k| (*k, Some(row))));
+            }
+        });
         let store = gtk_tree_view_get_model(tv);
         if store.is_null() {
             return;
         }
-        let rows: &[TreeRow] = rows;
-        // children of every row (and the roots) from the pre-order flattening
-        let mut kids: Vec<Vec<usize>> = vec![vec![]; rows.len()];
-        let mut roots: Vec<usize> = vec![];
-        let mut stack: Vec<usize> = vec![];
-        for (i, r) in rows.iter().enumerate() {
-            stack.truncate((r.depth as usize).min(stack.len()));
-            match stack.last() {
-                Some(p) => kids[*p].push(i),
-                None => roots.push(i),
-            }
-            stack.push(i);
-        }
-        // Fill the store while the view is detached (otherwise the view reacts to every row), and
-        // insert each node's children last-to-first with `prepend`: `append` walks the sibling
-        // list, which makes a node with thousands of children quadratic.
-        g_object_ref(store);
-        gtk_tree_view_set_model(tv, NULL);
-        gtk_tree_store_clear(store);
-        let mut iters: Vec<TreeIter> = vec![TreeIter::new(); rows.len()];
-        let mut todo: Vec<(usize, Option<usize>)> = roots.iter().map(|r| (*r, None)).collect();
-        while let Some((row, parent)) = todo.pop() {
-            let r = &rows[row];
-            let parent_iter =
-                parent.map_or(std::ptr::null_mut(), |p| &mut iters[p] as *mut TreeIter);
-            let mut it = TreeIter::new();
-            gtk_tree_store_prepend(store, &mut it, parent_iter);
-            gtk_tree_store_set(
-                store,
-                &mut it,
-                0 as c_int,
-                cs(&r.text).as_ptr(),
-                1 as c_int,
-                r.node,
-                -1 as c_int,
-            );
-            if r.has_children && kids[row].is_empty() {
-                // placeholder child so lazily loaded nodes show an expander
-                let mut d = TreeIter::new();
-                gtk_tree_store_append(store, &mut d, &mut it);
-                gtk_tree_store_set(
-                    store,
-                    &mut d,
-                    0 as c_int,
-                    c"".as_ptr(),
-                    1 as c_int,
-                    0u64,
-                    -1 as c_int,
-                );
-            }
-            iters[row] = it;
-            todo.extend(kids[row].iter().map(|k| (*k, Some(row))));
-        }
-        gtk_tree_view_set_model(tv, store);
-        g_object_unref(store);
         // expand parents before children (the flattening is pre-order)
         for (r, it) in rows.iter().zip(iters.iter_mut()) {
             if r.expanded {
                 let path = gtk_tree_model_get_path(store, it);
-                gtk_tree_view_expand_row(tv, path, 0);
-                gtk_tree_path_free(path);
+                if !path.is_null() {
+                    gtk_tree_view_expand_row(tv, path, 0);
+                    gtk_tree_path_free(path);
+                }
             }
         }
     }
@@ -2232,6 +2282,17 @@ unsafe fn build_combo(id: WidgetId, w: &mut W) {
     }
 }
 
+/// Append a single plain-text column reading model column 0 to a `GtkTreeView`.
+unsafe fn add_text_column(tv: P) {
+    unsafe {
+        let col = gtk_tree_view_column_new();
+        let r = gtk_cell_renderer_text_new();
+        gtk_tree_view_column_pack_start(col, r, 1);
+        gtk_tree_view_column_add_attribute(col, r, c"text".as_ptr(), 0);
+        gtk_tree_view_append_column(tv, col);
+    }
+}
+
 /// Build the native widget(s) of a `ListBox` into `w`: a headerless one-column tree view over a
 /// list store. (A `GtkListBox` makes a widget per row and takes seconds, quadratically, to fill
 /// once it is on screen; the tree view is virtual.)
@@ -2240,7 +2301,7 @@ unsafe fn build_list(id: WidgetId, w: &mut W) {
         let tv = gtk_tree_view_new();
         gtk_tree_view_set_headers_visible(tv, 0);
         let sel = gtk_tree_view_get_selection(tv);
-        gtk_tree_selection_set_mode(sel, 1);
+        gtk_tree_selection_set_mode(sel, SELECTION_SINGLE);
         connect(sel, b"changed\0", h_sel_changed as *const (), id);
         connect(tv, b"row-activated\0", h_tv_activated as *const (), id);
         ctx_hooks(tv, id);
@@ -2249,11 +2310,7 @@ unsafe fn build_list(id: WidgetId, w: &mut W) {
         let store = gtk_list_store_newv(1, types.as_mut_ptr());
         gtk_tree_view_set_model(tv, store);
         g_object_unref(store);
-        let col = gtk_tree_view_column_new();
-        let r = gtk_cell_renderer_text_new();
-        gtk_tree_view_column_pack_start(col, r, 1);
-        gtk_tree_view_column_add_attribute(col, r, c"text".as_ptr(), 0);
-        gtk_tree_view_append_column(tv, col);
+        add_text_column(tv);
         w.w = scrolled(tv);
         w.inner = tv;
     }
@@ -2264,9 +2321,10 @@ unsafe fn build_tree_view(id: WidgetId, kind: Kind, w: &mut W) {
     unsafe {
         let tv = gtk_tree_view_new();
         let sel = gtk_tree_view_get_selection(tv);
-        gtk_tree_selection_set_mode(sel, 1);
+        gtk_tree_selection_set_mode(sel, SELECTION_SINGLE);
         connect(sel, b"changed\0", h_sel_changed as *const (), id);
         connect(tv, b"row-activated\0", h_tv_activated as *const (), id);
+        ctx_hooks(tv, id);
         focus_hooks(tv, id);
         if kind == Kind::Tree {
             gtk_tree_view_set_headers_visible(tv, 0);
@@ -2274,16 +2332,95 @@ unsafe fn build_tree_view(id: WidgetId, kind: Kind, w: &mut W) {
             let store = gtk_tree_store_newv(2, types.as_mut_ptr());
             gtk_tree_view_set_model(tv, store);
             g_object_unref(store);
-            let col = gtk_tree_view_column_new();
-            let r = gtk_cell_renderer_text_new();
-            gtk_tree_view_column_pack_start(col, r, 1);
-            gtk_tree_view_column_add_attribute(col, r, c"text".as_ptr(), 0);
-            gtk_tree_view_append_column(tv, col);
+            add_text_column(tv);
             connect(tv, b"row-expanded\0", h_row_expanded as *const (), id);
             connect(tv, b"row-collapsed\0", h_row_collapsed as *const (), id);
         }
         w.w = scrolled(tv);
         w.inner = tv;
+    }
+}
+
+/// Build the native widget(s) of a `Calendar` into `w`.
+unsafe fn build_calendar(id: WidgetId, w: &mut W) {
+    unsafe {
+        let c = gtk_calendar_new();
+        connect(c, b"day-selected\0", h_calendar_changed as *const (), id);
+        connect(c, b"month-changed\0", h_calendar_changed as *const (), id);
+        focus_hooks(c, id);
+        ctx_hooks(c, id);
+        w.w = c;
+    }
+}
+
+/// Build the native widget(s) of a `Page` into `w`.
+unsafe fn build_page(pw: Option<W>, w: &mut W) {
+    unsafe {
+        let page = gtk_fixed_new();
+        let nb = pw.map_or(NULL, |p| p.w);
+        // GTK 3 raises a critical when a notebook that is hidden while it gets a visible
+        // page is later shown in a mapped window: show the page only once the notebook is
+        // (and `show_pages` does it when the notebook is shown later)
+        if gtk_widget_get_visible(nb) != 0 {
+            gtk_widget_show(page);
+        }
+        gtk_notebook_append_page(nb, page, NULL);
+        w.w = page;
+        w.inner = page;
+    }
+}
+
+/// Build a `MenuBar` and pack it at the top of its parent `Window`.
+unsafe fn build_menu_bar(parent: Option<WidgetId>, pw: Option<W>, w: &mut W) -> Result<WidgetId> {
+    unsafe {
+        let bar = gtk_menu_bar_new();
+        let (Some(pid), Some(p)) = (parent, pw.filter(|p| p.kind == Kind::Window)) else {
+            gtk_widget_destroy(bar); // never added to anything: release the floating ref
+            return Err(Error::InvalidHandle);
+        };
+        gtk_box_pack_start(p.outer, bar, 0, 0, 0);
+        gtk_box_reorder_child(p.outer, bar, 0);
+        gtk_widget_show(bar);
+        w.w = bar;
+        w.inner = bar;
+        upd(pid, |p| p.menubar = bar);
+        Ok(pid)
+    }
+}
+
+/// Build a `Menu` (submenu item + attached `GtkMenu`).
+unsafe fn build_menu(pw: Option<W>, w: &mut W) {
+    unsafe {
+        let item = gtk_menu_item_new();
+        let sub = gtk_menu_new();
+        gtk_menu_item_set_submenu(item, sub);
+        gtk_menu_shell_append(pw.map_or(NULL, |p| p.inner), item);
+        gtk_widget_show(item);
+        w.w = item;
+        w.inner = sub;
+    }
+}
+
+/// Build a `MenuItem`, `CheckMenuItem`, or `MenuSeparator` inside its parent menu.
+unsafe fn build_menu_item(id: WidgetId, kind: Kind, pw: Option<W>, w: &mut W) {
+    unsafe {
+        let item = match kind {
+            Kind::MenuItem => {
+                let i = gtk_menu_item_new();
+                connect(i, b"activate\0", h_clicked as *const (), id);
+                i
+            }
+            Kind::CheckMenuItem => {
+                let i = gtk_check_menu_item_new();
+                connect(i, b"toggled\0", h_menu_toggled as *const (), id);
+                i
+            }
+            _ => gtk_separator_menu_item_new(),
+        };
+        gtk_menu_shell_append(pw.map_or(NULL, |p| p.inner), item);
+        gtk_widget_show(item);
+        w.w = item;
+        w.inner = item;
     }
 }
 
