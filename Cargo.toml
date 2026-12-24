@@ -31,6 +31,24 @@ name = "file_manager"
 path = "examples/file_manager/main.rs"
 test = true
 
+# System activity & process monitor (examples/activity_monitor/).
+[[example]]
+name = "activity_monitor"
+path = "examples/activity_monitor/main.rs"
+test = true
+
+# Gopher & Gemini browser with site-map canvas and lazy tree (examples/gopher_gemini/).
+[[example]]
+name = "gopher_gemini"
+path = "examples/gopher_gemini/main.rs"
+test = true
+
+# SQLite database browser & editor with virtualized 50k-row grid (examples/sqlite_browser/).
+[[example]]
+name = "sqlite_browser"
+path = "examples/sqlite_browser/main.rs"
+test = true
+
 # Scaling benchmark of the core on the mock backend: `cargo run --release --features mock --example bench_mock`.
 [[example]]
 name = "bench_mock"
