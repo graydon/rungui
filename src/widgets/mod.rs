@@ -126,5 +126,6 @@ mod window;
 pub use buttons::*;
 pub use dialogs::*;
 use items::{on_select, selected, set_selected};
+pub use table::MAX_VIRTUAL_ROWS;
 use table::Thaw;
 pub use timer::*;

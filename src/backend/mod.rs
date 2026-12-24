@@ -261,6 +261,10 @@ pub enum Prop<'a> {
     /// Table: full replacement of the rows. Missing cells are empty, extra cells are ignored.
     /// Always followed by `Selected` (native rebuilds clear the selection).
     Rows(&'a [Vec<String>]),
+    /// Table: switch to (or refresh) virtual mode with `usize` rows. The backend fetches cells on
+    /// demand for visible rows only via `crate::core::virtual_table_cell(id, row, col)` instead of
+    /// storing a copy of every row. Always followed by `Selected`/`Selection`.
+    VirtualRows(usize),
     /// Table: replace the text of one cell, sent instead of `Rows` when only a few cells changed
     /// (`row` and `col` are inside the last `Rows` and `Columns`). Selection and scroll position
     /// must stay as they are.
@@ -352,9 +356,11 @@ impl Prop<'_> {
             Prop::ReadOnly(_) | Prop::Monospace(_) => text_input,
             Prop::Indeterminate(_) => kind == ProgressBar,
             Prop::Resizable(_) | Prop::Position { .. } | Prop::MinSize(_) => kind == Window,
-            Prop::Columns(_) | Prop::Rows(_) | Prop::Cell { .. } | Prop::SortIndicator(_) => {
-                kind == Table
-            }
+            Prop::Columns(_)
+            | Prop::Rows(_)
+            | Prop::VirtualRows(_)
+            | Prop::Cell { .. }
+            | Prop::SortIndicator(_) => kind == Table,
             Prop::TreeRows(_) | Prop::TreeSelected(_) => kind == Tree,
             Prop::Orientation(_) => kind == Sash,
             Prop::Wrap(_) => kind == TextArea,

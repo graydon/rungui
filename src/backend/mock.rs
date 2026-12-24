@@ -52,10 +52,14 @@ pub struct MockWidget {
     pub bounds_pushes: u32,
     /// Number of `Prop::Rows` pushes received.
     pub rows_pushes: u32,
+    /// Number of `Prop::VirtualRows` pushes received.
+    pub virtual_pushes: u32,
     /// Table state as last pushed by the core.
     pub columns: Vec<Column>,
-    /// Table rows.
+    /// Table rows (when in owned mode).
     pub rows: Vec<Vec<String>>,
+    /// Virtual table row count (`Some(n)` when `Prop::VirtualRows` is active).
+    pub virtual_rows: Option<usize>,
     /// Table sort arrow as (column, ascending).
     pub sort: Option<(usize, bool)>,
     /// Tree state as last pushed by the core (user_tree_expand mutates `expanded`).
@@ -262,8 +266,14 @@ impl Backend for Mock {
                 Prop::Focus => w.focused = true,
                 Prop::Columns(c) => w.columns = c.to_vec(),
                 Prop::Rows(r) => {
+                    w.virtual_rows = None;
                     w.rows = r.to_vec();
                     w.rows_pushes += 1;
+                }
+                Prop::VirtualRows(n) => {
+                    w.rows.clear();
+                    w.virtual_rows = Some(*n);
+                    w.virtual_pushes += 1;
                 }
                 Prop::Cell { row, col, text } => {
                     if let Some(r) = w.rows.get_mut(*row) {
@@ -596,6 +606,11 @@ pub fn user_select_row(id: WidgetId, row: Option<usize>) {
 /// The user double-clicks (or presses Enter on) a table row.
 pub fn user_activate_row(id: WidgetId, row: usize) {
     core::event(id, Event::Activated(row))
+}
+/// Simulate the backend painting one cell of a virtual [`crate::Table`] on demand.
+pub fn virtual_cell(id: WidgetId, row: usize, col: usize) -> String {
+    core::flush_models();
+    core::virtual_table_cell(id, row, col)
 }
 /// The user clicks a table column header.
 pub fn user_click_column(id: WidgetId, col: usize) {

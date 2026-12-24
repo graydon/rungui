@@ -142,6 +142,67 @@ pub const WRAP_WORD_CHAR: c_int = 3;
 
 pub const G_TYPE_STRING: c_ulong = 16 << 2;
 pub const G_TYPE_UINT64: c_ulong = 10 << 2;
+pub const G_TYPE_OBJECT: c_ulong = 20 << 2;
+
+pub const TREE_MODEL_ITERS_PERSIST: c_int = 1;
+pub const TREE_MODEL_LIST_ONLY: c_int = 2;
+
+/// Opaque `GValue` (24 bytes on 64-bit, 20 on 32-bit; passed by pointer to GObject).
+#[repr(C)]
+pub struct GValue {
+    pub g_type: c_ulong,
+    pub data: [u64; 2],
+}
+
+/// `GObject` base header (3 pointer-sized words on 32- and 64-bit Linux).
+#[repr(C)]
+pub struct GObjectBase {
+    pub g_type_instance: P,
+    pub ref_count: c_uint,
+    pub qdata: P,
+}
+
+/// `GObjectClass` base layout (17 pointer-sized words).
+#[repr(C)]
+pub struct GObjectClassBase {
+    pub _words: [usize; 17],
+}
+
+/// `GInterfaceInfo` passed to `g_type_add_interface_static`.
+#[repr(C)]
+pub struct GInterfaceInfo {
+    pub interface_init: Option<unsafe extern "C" fn(P, P)>,
+    pub interface_finalize: Option<unsafe extern "C" fn(P, P)>,
+    pub interface_data: P,
+}
+
+/// `GtkTreeModelIface` vtable (22 pointer-sized words; every method slot is a function pointer).
+#[repr(C)]
+pub struct GtkTreeModelIface {
+    pub g_iface: [P; 2],
+    // signals
+    pub row_changed: P,
+    pub row_inserted: P,
+    pub row_has_child_toggled: P,
+    pub row_deleted: P,
+    pub rows_reordered: P,
+    // virtual methods
+    pub get_flags: Option<unsafe extern "C" fn(P) -> c_int>,
+    pub get_n_columns: Option<unsafe extern "C" fn(P) -> c_int>,
+    pub get_column_type: Option<unsafe extern "C" fn(P, c_int) -> c_ulong>,
+    pub get_iter: Option<unsafe extern "C" fn(P, *mut TreeIter, P) -> c_int>,
+    pub get_path: Option<unsafe extern "C" fn(P, *mut TreeIter) -> P>,
+    pub get_value: Option<unsafe extern "C" fn(P, *mut TreeIter, c_int, *mut GValue)>,
+    pub iter_next: Option<unsafe extern "C" fn(P, *mut TreeIter) -> c_int>,
+    pub iter_previous: Option<unsafe extern "C" fn(P, *mut TreeIter) -> c_int>,
+    pub iter_children: Option<unsafe extern "C" fn(P, *mut TreeIter, *mut TreeIter) -> c_int>,
+    pub iter_has_child: Option<unsafe extern "C" fn(P, *mut TreeIter) -> c_int>,
+    pub iter_n_children: Option<unsafe extern "C" fn(P, *mut TreeIter) -> c_int>,
+    pub iter_nth_child: Option<unsafe extern "C" fn(P, *mut TreeIter, *mut TreeIter, c_int) -> c_int>,
+    pub iter_parent: Option<unsafe extern "C" fn(P, *mut TreeIter, *mut TreeIter) -> c_int>,
+    pub ref_node: P,
+    pub unref_node: P,
+}
 
 pub type TreeForeachFn = unsafe extern "C" fn(P, P, *mut TreeIter, P) -> c_int;
 
@@ -246,6 +307,25 @@ unsafe extern "C" {
     pub fn g_object_unref(o: P);
     pub fn g_object_ref(o: P) -> P;
     pub fn g_object_ref_sink(o: P) -> P;
+    pub fn g_object_new(ty: c_ulong, first_prop: *const c_char, ...) -> P;
+    pub fn g_type_register_static_simple(
+        parent: c_ulong,
+        name: *const c_char,
+        class_size: c_uint,
+        class_init: Option<unsafe extern "C" fn(P, P)>,
+        instance_size: c_uint,
+        instance_init: Option<unsafe extern "C" fn(P, P)>,
+        flags: c_int,
+    ) -> c_ulong;
+    pub fn g_type_add_interface_static(
+        instance_type: c_ulong,
+        interface_type: c_ulong,
+        info: *const GInterfaceInfo,
+    );
+    pub fn g_value_init(val: *mut GValue, g_type: c_ulong) -> *mut GValue;
+    pub fn g_value_set_string(val: *mut GValue, s: *const c_char);
+    pub fn gtk_tree_model_get_type() -> c_ulong;
+    pub fn gtk_tree_view_set_fixed_height_mode(tv: P, enable: c_int);
     pub fn g_set_prgname(n: *const c_char);
     pub fn g_set_application_name(n: *const c_char);
 

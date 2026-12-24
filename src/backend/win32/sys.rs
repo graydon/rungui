@@ -212,6 +212,11 @@ pub struct NMLISTVIEW {
     pub lParam: isize,
 }
 #[repr(C)]
+pub struct NMLVDISPINFOW {
+    pub hdr: NMHDR,
+    pub item: LVITEMW,
+}
+#[repr(C)]
 pub struct HDITEMW {
     pub mask: u32,
     pub cxy: i32,
@@ -564,9 +569,14 @@ pub const HDM_SETITEMW: u32 = 0x120C;
 pub const HDI_FORMAT: u32 = 4;
 pub const HDF_SORTUP: i32 = 0x400;
 pub const HDF_SORTDOWN: i32 = 0x200;
+pub const LVS_OWNERDATA: u32 = 0x1000;
+pub const LVSICF_NOINVALIDATEALL: isize = 1;
+pub const LVSICF_NOSCROLL: isize = 2;
 pub const LVN_ITEMCHANGED: i32 = -101;
 pub const LVN_COLUMNCLICK: i32 = -108;
+pub const LVN_ODSTATECHANGED: i32 = -115;
 pub const LVN_KEYDOWN: i32 = -155;
+pub const LVN_GETDISPINFOW: i32 = -177;
 pub const NM_DBLCLK: i32 = -3;
 pub const TVM_INSERTITEMW: u32 = 0x1132;
 pub const TVM_DELETEITEM: u32 = 0x1101;

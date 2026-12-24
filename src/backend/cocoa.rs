@@ -281,6 +281,8 @@ struct TNode {
 #[derive(Default)]
 struct State {
     rows: HashMap<WidgetId, Vec<Vec<String>>>,
+    /// Virtual tables: widget -> virtual row count (cells fetched on demand from `core::virtual_table_cell`).
+    virtual_rows: HashMap<WidgetId, usize>,
     trees: HashMap<WidgetId, TreeModel>,
     ents: HashMap<WidgetId, Entry>,
     /// native pointer -> widget
@@ -714,7 +716,11 @@ extern "C" fn tv_rows(_t: Id, _c: Sel, tv: Id) -> isize {
     catch_unwind(AssertUnwindSafe(|| {
         let Some((id, e)) = lookup(tv) else { return 0 };
         st(|s| match e.kind {
-            Kind::Table => s.rows.get(&id).map_or(0, |r| r.len()),
+            Kind::Table => s
+                .virtual_rows
+                .get(&id)
+                .copied()
+                .unwrap_or_else(|| s.rows.get(&id).map_or(0, |r| r.len())),
             _ => s.items.get(&id).map_or(0, |r| r.len()),
         }) as isize
     }))
@@ -731,12 +737,16 @@ extern "C" fn tv_value(_t: Id, _c: Sel, tv: Id, col: Id, row: isize) -> Id {
             return ns("");
         };
         let row = row.max(0) as usize;
+        let col_idx = column_index(col);
+        if e.kind == Kind::Table && st(|s| s.virtual_rows.contains_key(&id)) {
+            return ns(&core::virtual_table_cell(id, row, col_idx));
+        }
         let text = st(|s| match e.kind {
             Kind::Table => s
                 .rows
                 .get(&id)
                 .and_then(|r| r.get(row))
-                .and_then(|r| r.get(column_index(col)))
+                .and_then(|r| r.get(col_idx))
                 .cloned(),
             _ => s.items.get(&id).and_then(|v| v.get(row)).cloned(),
         });
@@ -1780,6 +1790,7 @@ impl Backend for Cocoa {
             }
             s.items.remove(&id);
             s.rows.remove(&id);
+            s.virtual_rows.remove(&id);
             s.range.remove(&id);
             s.imgsz.remove(&id);
             s.readonly.remove(&id);
@@ -1907,6 +1918,7 @@ impl Backend for Cocoa {
             Prop::Resizable(r) => prop_resizable(id, &e, *r),
             Prop::Columns(cols) => set_columns(&e, cols),
             Prop::Rows(rows) => prop_rows(id, &e, rows),
+            Prop::VirtualRows(n) => prop_virtual_rows(id, &e, *n),
             Prop::Cell { row, col, text } => prop_cell(id, &e, *row, *col, text),
             Prop::SortIndicator(si) => set_sort_indicator(&e, *si),
             Prop::TreeRows(rows) => set_tree_rows(id, &e, rows),
@@ -3199,7 +3211,22 @@ fn prop_rows(id: WidgetId, e: &Entry, rows: &[Vec<String>]) {
     if e.kind != Kind::Table {
         return;
     }
-    st(|s| s.rows.insert(id, rows.to_vec()));
+    st(|s| {
+        s.virtual_rows.remove(&id);
+        s.rows.insert(id, rows.to_vec());
+    });
+    vm!(e.aux, "reloadData");
+}
+
+/// `Prop::VirtualRows`.
+fn prop_virtual_rows(id: WidgetId, e: &Entry, count: usize) {
+    if e.kind != Kind::Table {
+        return;
+    }
+    st(|s| {
+        s.rows.remove(&id);
+        s.virtual_rows.insert(id, count);
+    });
     vm!(e.aux, "reloadData");
 }
 

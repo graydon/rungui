@@ -14,10 +14,58 @@ fn cells<S: AsRef<str>>(c: &[S]) -> Vec<String> {
     c.iter().map(|s| s.as_ref().to_string()).collect()
 }
 
+/// Maximum row count accepted for a virtual [`Table`] (fits in signed 32-bit native row indices).
+pub const MAX_VIRTUAL_ROWS: usize = i32::MAX as usize;
+
 impl Table {
     /// An empty table without columns.
     pub fn new(parent: impl Into<WidgetId>) -> Table {
         make(Table::from_id, Kind::Table, parent, |_| {})
+    }
+    /// Attach a lazy data source for an unbounded or large backing store.
+    ///
+    /// Switches the table to virtual mode with `row_count` rows (clamped to [`MAX_VIRTUAL_ROWS`]).
+    /// `cell_provider(row, col)` is called on demand for visible rows only; no copy of the rows is
+    /// stored in the toolkit. Calling [`Table::set_rows`] or [`Table::clear`] exits virtual mode.
+    pub fn set_data_source(
+        &self,
+        row_count: usize,
+        cell_provider: impl FnMut(usize, usize) -> String + 'static,
+    ) {
+        let count = row_count.min(MAX_VIRTUAL_ROWS);
+        core::data_update(self.id(), core::Data::TableRows, |n| {
+            if let Some(t) = n.table_mut() {
+                t.rows.clear();
+                t.virtual_count = Some(count);
+                t.data_source = Some(Box::new(cell_provider));
+                t.sel.truncate_to(count);
+            }
+        });
+    }
+    /// Update the row count of a virtual table (no-op unless [`Table::set_data_source`] is active)
+    /// and trigger a repaint of visible rows.
+    pub fn set_virtual_row_count(&self, row_count: usize) {
+        let count = row_count.min(MAX_VIRTUAL_ROWS);
+        core::data_update(self.id(), core::Data::TableRows, |n| {
+            if let Some(t) = n.table_mut().filter(|t| t.virtual_count.is_some()) {
+                t.virtual_count = Some(count);
+                t.sel.truncate_to(count);
+            }
+        });
+    }
+    /// Ask the backend to re-query visible cells from the virtual data source (e.g. after the
+    /// backing store was sorted, filtered or updated in place).
+    pub fn refresh_rows(&self) {
+        if self.is_virtual() {
+            core::push(self.id(), core::Data::TableRows);
+        }
+    }
+    /// Whether this table is backed by a virtual data source ([`Table::set_data_source`]).
+    pub fn is_virtual(&self) -> bool {
+        core::read(self.id(), |n| {
+            n.table().is_some_and(|t| t.virtual_count.is_some())
+        })
+        .unwrap_or(false)
     }
     /// Replace the columns (rows and selection are kept). At most [`MAX_COLUMNS`] are kept.
     pub fn set_columns(&self, cols: &[Column]) {
@@ -45,11 +93,14 @@ impl Table {
             .flatten()
             .unwrap_or_default()
     }
-    /// Replace all rows. The selection is cleared if it is now out of range.
+    /// Replace all rows (exits virtual mode if a data source was attached).
+    /// The selection is cleared if it is now out of range.
     pub fn set_rows<S: AsRef<str>>(&self, rows: &[Vec<S>]) {
         let v: Vec<Vec<String>> = rows.iter().map(|r| cells(r)).collect();
         core::data_update(self.id(), core::Data::TableRows, |n| {
             if let Some(t) = n.table_mut() {
+                t.virtual_count = None;
+                t.data_source = None;
                 t.rows = v;
                 t.sel.truncate_to(t.rows.len());
             }
@@ -86,10 +137,12 @@ impl Table {
             }
         });
     }
-    /// Remove every row.
+    /// Remove every row (and detach any virtual data source).
     pub fn clear(&self) {
         core::data_update(self.id(), core::Data::TableRows, |n| {
             if let Some(t) = n.table_mut() {
+                t.virtual_count = None;
+                t.data_source = None;
                 t.rows.clear();
                 t.sel.items.clear();
             }
@@ -111,27 +164,50 @@ impl Table {
             t.batch.cells.push((row, col));
         });
     }
-    /// The text of one cell (empty when out of range).
+    /// The text of one cell (empty when out of range). Works in virtual mode too.
     pub fn cell(&self, row: usize, col: usize) -> String {
+        if self.is_virtual() {
+            let ok = core::read(self.id(), |n| {
+                n.table()
+                    .is_some_and(|t| row < t.row_count() && col < t.columns.len())
+            })
+            .unwrap_or(false);
+            return if ok {
+                core::virtual_table_cell(self.id(), row, col)
+            } else {
+                String::new()
+            };
+        }
         core::read(self.id(), |n| n.table()?.rows.get(row)?.get(col).cloned())
             .flatten()
             .unwrap_or_default()
     }
-    /// The cells of a row (empty when out of range).
+    /// The cells of a row (empty when out of range). Works in virtual mode too.
     pub fn row(&self, row: usize) -> Vec<String> {
+        if self.is_virtual() {
+            let ncols = core::read(self.id(), |n| {
+                let t = n.table()?;
+                (row < t.row_count()).then_some(t.columns.len())
+            })
+            .flatten()
+            .unwrap_or(0);
+            return (0..ncols)
+                .map(|c| core::virtual_table_cell(self.id(), row, c))
+                .collect();
+        }
         core::read(self.id(), |n| n.table()?.rows.get(row).cloned())
             .flatten()
             .unwrap_or_default()
     }
-    /// Every row.
+    /// Every owned row (empty in virtual mode — use [`Table::row`] or [`Table::cell`] instead).
     pub fn rows(&self) -> Vec<Vec<String>> {
         core::read(self.id(), |n| n.table().map(|t| t.rows.clone()))
             .flatten()
             .unwrap_or_default()
     }
-    /// How many rows there are.
+    /// How many rows there are (works in both owned and virtual mode).
     pub fn row_count(&self) -> usize {
-        core::read(self.id(), |n| n.table().map_or(0, |t| t.rows.len())).unwrap_or(0)
+        core::read(self.id(), |n| n.table().map_or(0, |t| t.row_count())).unwrap_or(0)
     }
     /// Run `f` and send the table to the backend once at the end (fast bulk updates).
     pub fn batch(&self, f: impl FnOnce(&Table)) {
@@ -143,7 +219,8 @@ impl Table {
     pub fn set_selected(&self, row: Option<usize>) {
         core::data_update(self.id(), core::Data::TableSelected, |n| {
             if let Some(t) = n.table_mut() {
-                t.sel.set_one(row.filter(|i| *i < t.rows.len()));
+                let len = t.row_count();
+                t.sel.set_one(row.filter(|i| *i < len));
             }
         });
     }
@@ -153,11 +230,8 @@ impl Table {
     }
     /// The selected row's cells.
     pub fn selected_row(&self) -> Option<Vec<String>> {
-        core::read(self.id(), |n| {
-            let t = n.table()?;
-            t.rows.get(t.sel.first()?).cloned()
-        })
-        .flatten()
+        let idx = self.selected()?;
+        Some(self.row(idx))
     }
     /// Let the user select several rows (Ctrl/Shift-click, or the platform's way). Default off.
     /// Turning it off keeps only the first selected row. No callback fires.
@@ -179,18 +253,7 @@ impl Table {
     }
     /// The cells of every selected row, in row order.
     pub fn selected_rows(&self) -> Vec<Vec<String>> {
-        core::read(self.id(), |n| {
-            let t = n.table()?;
-            Some(
-                t.sel
-                    .items
-                    .iter()
-                    .filter_map(|i| t.rows.get(*i).cloned())
-                    .collect(),
-            )
-        })
-        .flatten()
-        .unwrap_or_default()
+        self.selection().into_iter().map(|i| self.row(i)).collect()
     }
     /// Run `f` with the whole selection when the user changes it.
     pub fn on_selection(&self, f: impl FnMut(&[usize]) + 'static) {

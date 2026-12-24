@@ -1,10 +1,11 @@
-//! Table/tree model pushes to the backend (with batching via `freeze`).
+//! Table/tree model pushes to the backend (with batching via `freeze`) and virtual data sources.
 
 use super::model::{Batch, Data, Node};
 use super::props::modify;
-use super::{wake, with};
+use super::{guarded, wake, with};
 use crate::backend::{Backend, Native as B, Prop};
 use crate::types::*;
+use std::collections::HashSet;
 
 // ---------------------------------------------------------------- table/tree model pushes
 
@@ -98,11 +99,149 @@ pub fn freeze(id: WidgetId, on: bool) {
     }
 }
 
+/// Fetch one cell from a virtual [`crate::Table`]'s data source (re-entrancy and panic safe).
+/// Called by backends on demand when painting visible rows, and by `Table::cell`/`Table::row`.
+pub fn virtual_table_cell(id: WidgetId, row: usize, col: usize) -> String {
+    let cb = with(|r| {
+        let t = r.nodes.get_mut(&id)?.table_mut()?;
+        let count = t.virtual_count?;
+        if row >= count {
+            return None;
+        }
+        t.data_source.take()
+    })
+    .flatten();
+    let Some(mut cb) = cb else {
+        return String::new();
+    };
+    let mut out = String::new();
+    guarded(|| out = cb(row, col));
+    with(|r| {
+        if let Some(t) = r.nodes.get_mut(&id).and_then(|n| n.table_mut()) {
+            if t.data_source.is_none() && t.virtual_count.is_some() {
+                t.data_source = Some(cb);
+            }
+        }
+    });
+    out
+}
+
+/// Invoke a virtual [`crate::Tree`]'s data source for `parent` without holding the registry borrow.
+fn query_tree_source(id: WidgetId, parent: Option<u64>) -> Option<Vec<VirtualTreeItem>> {
+    let cb = with(|r| r.nodes.get_mut(&id)?.tree_mut()?.data_source.take()).flatten()?;
+    let mut cb = cb;
+    let mut items = vec![];
+    guarded(|| items = cb(parent.map(TreeNodeId)));
+    with(|r| {
+        if let Some(t) = r.nodes.get_mut(&id).and_then(|n| n.tree_mut()) {
+            if t.data_source.is_none() {
+                t.data_source = Some(cb);
+            }
+        }
+    });
+    Some(items)
+}
+
+/// Lazily load the direct children of `parent` (`None` = roots) from a virtual tree's data source.
+pub fn tree_load_virtual(id: WidgetId, parent: Option<u64>) {
+    let Some(items) = query_tree_source(id, parent) else {
+        return;
+    };
+    data_update(id, Data::TreeRows, |n| {
+        if let Some(t) = n.tree_mut() {
+            t.evict_children(parent);
+            t.populate_virtual(parent, items);
+        }
+    });
+}
+
+/// Evict descendants of a collapsed node in a virtual tree so memory stays O(expanded nodes).
+pub fn tree_collapse_virtual(id: WidgetId, node: u64) {
+    let is_virtual = with(|r| {
+        r.nodes
+            .get(&id)
+            .and_then(|n| n.tree())
+            .is_some_and(|t| t.data_source.is_some())
+    })
+    .unwrap_or(false);
+    if !is_virtual {
+        return;
+    }
+    data_update(id, Data::TreeRows, |n| {
+        if let Some(t) = n.tree_mut() {
+            if let Some(tn) = t.nodes.get_mut(&node) {
+                tn.expanded = false;
+                if !tn.children.is_empty() {
+                    tn.has_children = true;
+                }
+            }
+            t.evict_children(Some(node));
+        }
+    });
+}
+
+/// Refresh `parent` (`None` = entire tree from roots) from the virtual data source, re-expanding
+/// any nodes that were expanded before and still exist after the reload.
+pub fn tree_refresh_virtual(id: WidgetId, parent: Option<u64>) {
+    let prev = with(|r| {
+        let t = r.nodes.get(&id)?.tree()?;
+        t.data_source.as_ref()?;
+        let expanded: HashSet<u64> = t
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.expanded)
+            .map(|(k, _)| *k)
+            .collect();
+        Some((expanded, t.selected))
+    })
+    .flatten();
+    let Some((was_expanded, prev_sel)) = prev else {
+        return;
+    };
+    freeze(id, true);
+    let mut queue = vec![parent];
+    while let Some(cur) = queue.pop() {
+        let Some(items) = query_tree_source(id, cur) else {
+            break;
+        };
+        let next_expanded: Vec<u64> = items
+            .iter()
+            .filter(|it| it.key != 0 && it.has_children && was_expanded.contains(&it.key))
+            .map(|it| it.key)
+            .collect();
+        data_update(id, Data::TreeRows, |n| {
+            if let Some(t) = n.tree_mut() {
+                t.evict_children(cur);
+                t.populate_virtual(cur, items);
+                for k in &next_expanded {
+                    if let Some(tn) = t.nodes.get_mut(k) {
+                        tn.expanded = true;
+                    }
+                }
+            }
+        });
+        for k in next_expanded.into_iter().rev() {
+            queue.push(Some(k));
+        }
+    }
+    if let Some(sel) = prev_sel {
+        data_update(id, Data::TreeRows, |n| {
+            if let Some(t) = n.tree_mut() {
+                if t.nodes.contains_key(&sel) {
+                    t.selected = Some(sel);
+                }
+            }
+        });
+    }
+    freeze(id, false);
+}
+
 fn send(id: WidgetId, dirty: Batch) {
     enum Snap {
         Table {
             cols: Option<Vec<Column>>,
             rows: Option<Vec<Vec<String>>>,
+            virtual_rows: Option<usize>,
             cells: Vec<(usize, usize, String)>,
             sel: Option<usize>,
             /// The whole selection when the table is in multi-select mode.
@@ -120,7 +259,8 @@ fn send(id: WidgetId, dirty: Batch) {
         let n = r.nodes.get_mut(&id)?;
         if let Some(t) = n.table_mut() {
             let send_rows = dirty.cols || dirty.rows;
-            let cells = if !send_rows && !dirty.cells.is_empty() {
+            let is_virtual = t.virtual_count.is_some();
+            let cells = if !send_rows && !is_virtual && !dirty.cells.is_empty() {
                 // cells that vanished with a later shrinking of the table are skipped
                 dirty
                     .cells
@@ -132,7 +272,8 @@ fn send(id: WidgetId, dirty: Batch) {
             };
             return Some(Snap::Table {
                 cols: dirty.cols.then(|| t.columns.clone()),
-                rows: send_rows.then(|| t.rows.clone()),
+                rows: (send_rows && !is_virtual).then(|| t.rows.clone()),
+                virtual_rows: send_rows.then_some(t.virtual_count).flatten(),
                 cells,
                 sel: t.sel.first(),
                 multi: t.sel.multi.then(|| t.sel.items.clone()),
@@ -154,6 +295,7 @@ fn send(id: WidgetId, dirty: Batch) {
         Snap::Table {
             cols,
             rows,
+            virtual_rows,
             cells,
             sel,
             multi,
@@ -164,7 +306,9 @@ fn send(id: WidgetId, dirty: Batch) {
             if let Some(c) = cols {
                 B::set(id, &Prop::Columns(&c));
             }
-            if let Some(r) = rows {
+            if let Some(n) = virtual_rows {
+                B::set(id, &Prop::VirtualRows(n));
+            } else if let Some(r) = rows {
                 B::set(id, &Prop::Rows(&r));
             }
             for (row, col, text) in &cells {

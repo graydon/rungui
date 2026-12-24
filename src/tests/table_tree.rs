@@ -622,3 +622,136 @@ fn set_cell_sends_only_the_cell() {
     assert_eq!(w.selected, Some(7));
     win.destroy();
 }
+
+#[test]
+fn virtual_table_million_rows_and_hostile_provider() {
+    init();
+    let win = Window::new("w");
+    let t = Table::new(win);
+    t.set_columns(&[Column::new("Row"), Column::new("Val")]);
+    let calls = Rc::new(Cell::new(0usize));
+    let c = calls.clone();
+    t.set_data_source(1_000_000, move |r, col| {
+        c.set(c.get() + 1);
+        format!("r{r}:c{col}")
+    });
+    assert!(t.is_virtual());
+    assert_eq!(t.row_count(), 1_000_000);
+    assert!(t.rows().is_empty());
+    App::update();
+    let w = widget(t.id()).unwrap();
+    assert_eq!(w.virtual_rows, Some(1_000_000));
+    assert!(w.rows.is_empty());
+    assert_eq!(calls.get(), 0, "no rows fetched until queried");
+
+    // On-demand queries through both backend (`mock::virtual_cell`) and handle API
+    assert_eq!(mock::virtual_cell(t.id(), 999_999, 1), "r999999:c1");
+    assert_eq!(t.cell(42, 0), "r42:c0");
+    assert_eq!(t.row(5), vec!["r5:c0", "r5:c1"]);
+    assert_eq!(t.cell(1_000_000, 0), ""); // out of range
+    assert_eq!(calls.get(), 4);
+
+    // Selection, multi-select, and activation work on virtual rows
+    t.set_multi_select(true);
+    t.set_selection(&[10, 500_000, 2_000_000]);
+    assert_eq!(t.selection(), vec![10, 500_000]);
+    assert_eq!(t.selected_row(), Some(vec!["r10:c0".into(), "r10:c1".into()]));
+    let act = Rc::new(Cell::new(None));
+    let a = act.clone();
+    t.on_activate(move |r| a.set(Some(r)));
+    mock::user_activate_row(t.id(), 500_000);
+    assert_eq!(act.get(), Some(500_000));
+    mock::user_activate_row(t.id(), 1_000_000); // out of range ignored
+    assert_eq!(act.get(), Some(500_000));
+
+    // Shrinking virtual row count trims selection
+    t.set_virtual_row_count(100);
+    assert_eq!(t.row_count(), 100);
+    assert_eq!(t.selection(), vec![10]);
+    let before_p = widget(t.id()).unwrap().virtual_pushes;
+    t.refresh_rows();
+    App::update();
+    assert!(widget(t.id()).unwrap().virtual_pushes > before_p);
+
+    // Panicking provider is caught safely
+    t.set_data_source(10, |r, _| {
+        if r == 3 {
+            panic!("boom");
+        }
+        format!("ok-{r}")
+    });
+    assert_eq!(mock::virtual_cell(t.id(), 3, 0), "");
+    assert_eq!(mock::virtual_cell(t.id(), 4, 0), "ok-4");
+
+    // Switching back to owned rows exits virtual mode
+    t.set_rows(&[vec!["a", "b"]]);
+    assert!(!t.is_virtual());
+    assert_eq!(t.row_count(), 1);
+    App::update();
+    assert_eq!(widget(t.id()).unwrap().virtual_rows, None);
+    assert_eq!(widget(t.id()).unwrap().rows, vec![vec!["a", "b"]]);
+    win.destroy();
+}
+
+#[test]
+fn virtual_tree_lazy_expand_collapse_evict_and_refresh() {
+    init();
+    let win = Window::new("w");
+    let tree = Tree::new(win);
+    let version = Rc::new(Cell::new(1u32));
+    let v = version.clone();
+    tree.set_data_source(move |parent| {
+        let ver = v.get();
+        match parent {
+            None => vec![
+                VirtualTreeItem::new(0, "ignored-zero", false),
+                VirtualTreeItem::new(1, format!("Root A v{ver}"), true),
+                VirtualTreeItem::new(2, format!("Root B v{ver}"), false),
+                VirtualTreeItem::new(1, "duplicate-key-ignored", false),
+            ],
+            Some(TreeNodeId(1)) => vec![
+                VirtualTreeItem::new(10, format!("Child 10 v{ver}"), true),
+                VirtualTreeItem::new(11, format!("Child 11 v{ver}"), false),
+            ],
+            Some(TreeNodeId(10)) => vec![VirtualTreeItem::new(100, format!("Leaf 100 v{ver}"), false)],
+            _ => vec![],
+        }
+    });
+    assert!(tree.is_virtual());
+    assert_eq!(tree.len(), 2, "only roots loaded initially");
+    assert_eq!(tree.text(TreeNodeId(1)), "Root A v1");
+
+    // User expands Root A -> children 10 & 11 load lazily
+    mock::user_tree_expand(tree.id(), 1, true);
+    assert_eq!(tree.len(), 4);
+    assert_eq!(tree.children(Some(TreeNodeId(1))), vec![TreeNodeId(10), TreeNodeId(11)]);
+
+    // Programmatic expand loads grandchild 100
+    tree.set_expanded(TreeNodeId(10), true);
+    assert_eq!(tree.len(), 5);
+    assert_eq!(tree.text(TreeNodeId(100)), "Leaf 100 v1");
+    tree.set_selected(Some(TreeNodeId(100)));
+
+    // Refresh updates labels while preserving expansion & selection
+    version.set(2);
+    tree.refresh();
+    assert_eq!(tree.text(TreeNodeId(1)), "Root A v2");
+    assert_eq!(tree.text(TreeNodeId(100)), "Leaf 100 v2");
+    assert_eq!(tree.selected(), Some(TreeNodeId(100)));
+
+    // Collapsing Root A evicts its entire subtree (memory stays O(expanded))
+    mock::user_tree_expand(tree.id(), 1, false);
+    assert_eq!(tree.len(), 2);
+    assert!(!tree.contains(TreeNodeId(10)));
+    assert!(!tree.contains(TreeNodeId(100)));
+    assert_eq!(tree.selected(), None);
+    // Root A still advertises has_children so it can be expanded again
+    App::update();
+    let rows = widget(tree.id()).unwrap().tree_rows;
+    assert!(rows.iter().any(|r| r.node == 1 && r.has_children));
+
+    tree.clear();
+    assert!(!tree.is_virtual());
+    assert!(tree.is_empty());
+    win.destroy();
+}

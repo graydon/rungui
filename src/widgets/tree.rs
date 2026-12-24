@@ -11,6 +11,38 @@ impl Tree {
     pub fn new(parent: impl Into<WidgetId>) -> Tree {
         make(Tree::from_id, Kind::Tree, parent, |_| {})
     }
+    /// Attach a lazy, pull-based data source for an unbounded or large hierarchical store.
+    ///
+    /// `children_provider(parent)` is called immediately with `None` for the root items, and later
+    /// with `Some(node)` whenever a node is expanded. Collapsing a node automatically evicts its
+    /// descendants so memory stays proportional to the currently expanded branches. Each item's
+    /// non-zero [`VirtualTreeItem::key`] becomes its [`TreeNodeId`]. Calling [`Tree::clear`]
+    /// detaches the data source.
+    pub fn set_data_source(
+        &self,
+        children_provider: impl FnMut(Option<TreeNodeId>) -> Vec<VirtualTreeItem> + 'static,
+    ) {
+        core::modify(self.id(), |n| {
+            if let Some(t) = n.tree_mut() {
+                t.clear();
+                t.data_source = Some(Box::new(children_provider));
+            }
+        });
+        core::tree_load_virtual(self.id(), None);
+    }
+    /// Re-query the virtual data source from the roots, preserving expansion and selection for
+    /// keys that still exist. No-op unless [`Tree::set_data_source`] is active.
+    pub fn refresh(&self) {
+        core::tree_refresh_virtual(self.id(), None);
+    }
+    /// Re-query the virtual data source for one node's children (`None` = roots).
+    pub fn refresh_node(&self, parent: Option<TreeNodeId>) {
+        core::tree_refresh_virtual(self.id(), parent.map(|p| p.0));
+    }
+    /// Whether this tree is backed by a virtual data source ([`Tree::set_data_source`]).
+    pub fn is_virtual(&self) -> bool {
+        tree_do(self.id(), |t| t.data_source.is_some()).unwrap_or(false)
+    }
     /// Append a node under `parent` (`None` = top level). Returns `TreeNodeId(0)` for an unknown parent.
     pub fn add(&self, parent: Option<TreeNodeId>, text: &str) -> TreeNodeId {
         self.insert(parent, usize::MAX, text)
@@ -33,11 +65,12 @@ impl Tree {
             }
         });
     }
-    /// Remove every node.
+    /// Remove every node (and detach any virtual data source).
     pub fn clear(&self) {
         core::data_update(self.id(), core::Data::TreeRows, |n| {
             if let Some(t) = n.tree_mut() {
                 t.clear();
+                t.data_source = None;
             }
         });
     }
@@ -83,13 +116,22 @@ impl Tree {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
-    /// Programmatic expand/collapse (no callback fires).
+    /// Programmatic expand/collapse (no callback fires). In virtual mode, expanding loads children
+    /// on demand and collapsing evicts descendants.
     pub fn set_expanded(&self, node: TreeNodeId, v: bool) {
+        let is_virtual = self.is_virtual();
         core::data_update(self.id(), core::Data::TreeRows, |n| {
             if let Some(x) = n.tree_mut().and_then(|t| t.nodes.get_mut(&node.0)) {
                 x.expanded = v;
             }
         });
+        if is_virtual {
+            if v {
+                core::tree_load_virtual(self.id(), Some(node.0));
+            } else {
+                core::tree_collapse_virtual(self.id(), node.0);
+            }
+        }
     }
     /// Whether the node is expanded.
     pub fn expanded(&self, node: TreeNodeId) -> bool {

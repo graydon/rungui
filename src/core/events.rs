@@ -118,7 +118,7 @@ pub fn event(id: WidgetId, ev: Event) {
                     n.sel_mut()?.set_many(v, len);
                 }
                 Event::Activated(i) => {
-                    if n.table().is_some_and(|t| *i >= t.rows.len()) {
+                    if n.table().is_some_and(|t| *i >= t.row_count()) {
                         return None;
                     }
                 }
@@ -200,6 +200,13 @@ pub fn event(id: WidgetId, ev: Event) {
     }
     if key == Ev::Resized {
         layout_window(id);
+    }
+    if let Event::TreeExpanded(node, open) = ev {
+        if open {
+            super::data::tree_load_virtual(id, Some(node));
+        } else {
+            super::data::tree_collapse_virtual(id, node);
+        }
     }
     if matches!(ev, Event::Selected(_) | Event::Selection(_)) {
         // a list or table reports its selection both ways, however the backend sent it

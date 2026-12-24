@@ -119,6 +119,7 @@ struct W {
     wrap: bool,
     // Table / Tree
     cols: Vec<Column>,
+    virtual_rows: Option<usize>,
     last_sel: Option<usize>,
     nodes: HashMap<u64, isize>,
     last_tsel: Option<u64>,
@@ -170,6 +171,7 @@ impl W {
             mono: false,
             wrap: true,
             cols: vec![],
+            virtual_rows: None,
             last_sel: None,
             nodes: HashMap::new(),
             last_tsel: None,
@@ -1840,6 +1842,7 @@ fn set_impl(id: WidgetId, prop: &Prop) {
         Prop::Resizable(b) => set_resizable(&tg, b),
         Prop::Columns(cols) => set_columns(&tg, cols),
         Prop::Rows(rows) => set_rows(&tg, rows),
+        Prop::VirtualRows(n) => set_virtual_rows(&tg, *n),
         Prop::Cell { row, col, text } => set_cell(&tg, *row, *col, text),
         Prop::SortIndicator(s) => set_sort_indicator(&tg, s),
         Prop::TreeRows(rows) => set_tree_rows(&tg, rows),
@@ -2464,6 +2467,11 @@ fn on_notify(l: LPARAM) -> Option<LRESULT> {
             on_calendar_changed(cid, hdr.hwndFrom);
             Some(0)
         }
+        Kind::Table if code == LVN_GETDISPINFOW => {
+            // Paint-time callback for virtual (`LVS_OWNERDATA`) tables: must answer even when muted.
+            on_table_dispinfo(cid, l);
+            Some(0)
+        }
         Kind::Table if !muted() => on_table_notify(cid, hdr, l),
         Kind::Tree if !muted() => on_tree_notify(cid, hdr, l),
         Kind::SpinBox if code == UDN_DELTAPOS => {
@@ -2488,6 +2496,37 @@ fn on_tab_changed(cid: WidgetId, tabs: HWND) {
     emit(cid, Event::Selected(sel));
 }
 
+/// `LVN_GETDISPINFOW`: populate one visible cell of a virtual (`LVS_OWNERDATA`) ListView.
+fn on_table_dispinfo(cid: WidgetId, l: LPARAM) {
+    let nm = unsafe { &mut *(l as *mut NMLVDISPINFOW) };
+    if nm.item.mask & LVIF_TEXT == 0
+        || nm.item.iItem < 0
+        || nm.item.iSubItem < 0
+        || nm.item.pszText.is_null()
+        || nm.item.cchTextMax <= 0
+    {
+        return;
+    }
+    let text = core::virtual_table_cell(cid, nm.item.iItem as usize, nm.item.iSubItem as usize);
+    let max_units = (nm.item.cchTextMax as usize).saturating_sub(1);
+    let mut i = 0;
+    for u in text.encode_utf16() {
+        if u == 0 {
+            continue;
+        }
+        if i >= max_units {
+            break;
+        }
+        unsafe {
+            *nm.item.pszText.add(i) = u;
+        }
+        i += 1;
+    }
+    unsafe {
+        *nm.item.pszText.add(i) = 0;
+    }
+}
+
 /// Notifications of a list view (`l` points at the notification, `hdr` is its header).
 fn on_table_notify(cid: WidgetId, hdr: &NMHDR, l: LPARAM) -> Option<LRESULT> {
     match hdr.code as i32 {
@@ -2499,6 +2538,9 @@ fn on_table_notify(cid: WidgetId, hdr: &NMHDR, l: LPARAM) -> Option<LRESULT> {
                 }
             }
         }
+        LVN_ODSTATECHANGED => unsafe {
+            PostMessageW(msg_hwnd(), WM_SELCHECK, cid.0 as usize, 0);
+        },
         LVN_COLUMNCLICK => {
             let nm = unsafe { &*(l as *const NMLISTVIEW) };
             if nm.iSubItem >= 0 {
@@ -2731,7 +2773,58 @@ fn table_set_columns(id: WidgetId, cols: &[Column]) {
     }
 }
 
+/// Recreate a `Table` ListView to toggle creation-only `LVS_OWNERDATA` (virtual mode).
+fn recreate_table(id: WidgetId, owner_data: bool) {
+    let Some((multi, cols)) = get(id, |w| (w.multi, w.cols.clone())) else {
+        return;
+    };
+    let mut style = WS_CHILD | WS_TABSTOP | LVS_REPORT | LVS_SHOWSELALWAYS | LVS_NOSORTHEADER;
+    if !multi {
+        style |= LVS_SINGLESEL;
+    }
+    if owner_data {
+        style |= LVS_OWNERDATA;
+    }
+    recreate_control(
+        id,
+        WS_EX_CLIENTEDGE,
+        "SysListView32",
+        style,
+        |_old, new| {
+            let ex = (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP) as isize;
+            send(new, LVM_SETEXTENDEDLISTVIEWSTYLE, ex as usize, ex);
+        },
+        |_new| {
+            table_set_columns(id, &cols);
+        },
+    );
+}
+
+fn table_set_virtual_rows(id: WidgetId, count: usize) {
+    let was_virtual = get(id, |w| w.virtual_rows.is_some()).unwrap_or(false);
+    with_w(id, |w| w.virtual_rows = Some(count));
+    if !was_virtual {
+        recreate_table(id, true);
+    }
+    let Some(h) = get(id, |w| w.hwnd) else { return };
+    let n = count.min(i32::MAX as usize);
+    send(
+        h,
+        LVM_SETITEMCOUNT,
+        n,
+        LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL,
+    );
+    unsafe {
+        InvalidateRect(h, null(), 0);
+    }
+}
+
 fn table_set_rows(id: WidgetId, rows: &[Vec<String>]) {
+    let was_virtual = get(id, |w| w.virtual_rows.is_some()).unwrap_or(false);
+    if was_virtual {
+        with_w(id, |w| w.virtual_rows = None);
+        recreate_table(id, false);
+    }
     let Some((h, ncols)) = get(id, |w| (w.hwnd, w.cols.len().max(1))) else {
         return;
     };
@@ -4094,6 +4187,14 @@ fn set_rows(tg: &Target, rows: &[Vec<String>]) {
     let Target { id, kind, .. } = *tg;
     if kind == Kind::Table {
         table_set_rows(id, rows);
+    }
+}
+
+/// `Prop::VirtualRows`.
+fn set_virtual_rows(tg: &Target, count: usize) {
+    let Target { id, kind, .. } = *tg;
+    if kind == Kind::Table {
+        table_set_virtual_rows(id, count);
     }
 }
 

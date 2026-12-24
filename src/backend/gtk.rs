@@ -50,6 +50,9 @@ struct W {
     drag: Option<(f64, i32)>,
     /// ListBox/Table: several rows may be selected.
     multi: bool,
+    /// Table: number of columns and whether the model is a virtual `RunguiVirtualModel`.
+    ncols: usize,
+    virtual_model: bool,
     /// Calendar: the date last shown or reported, packed as year << 9 | month << 5 | day.
     date: u32,
 }
@@ -720,7 +723,237 @@ fn blank(kind: Kind, w: P, parent: Option<WidgetId>, win: Option<WidgetId>) -> W
         sash_pos: 0,
         drag: None,
         multi: false,
+        ncols: 0,
+        virtual_model: false,
         date: 0,
+    }
+}
+
+// ------------------------------------------------------------------ virtual GtkTreeModel
+
+/// Custom `GObject` implementing `GtkTreeModelIface` for O(1)-memory virtual [`crate::Table`]s.
+/// Stores row indices directly in `TreeIter::a` and fetches strings lazily via
+/// `crate::core::virtual_table_cell`.
+#[repr(C)]
+struct VirtualModel {
+    _parent: GObjectBase,
+    widget_id: u64,
+    row_count: usize,
+    n_cols: usize,
+    stamp: c_int,
+}
+
+#[repr(C)]
+struct VirtualModelClass {
+    _parent: GObjectClassBase,
+}
+
+thread_local! {
+    static VMODEL_TYPE: Cell<c_ulong> = const { Cell::new(0) };
+    static VMODEL_STAMP: Cell<c_int> = const { Cell::new(1) };
+}
+
+unsafe extern "C" fn vm_get_flags(_m: P) -> c_int {
+    TREE_MODEL_LIST_ONLY | TREE_MODEL_ITERS_PERSIST
+}
+unsafe extern "C" fn vm_get_n_columns(m: P) -> c_int {
+    unsafe { (*(m as *const VirtualModel)).n_cols.max(1) as c_int }
+}
+unsafe extern "C" fn vm_get_column_type(_m: P, _col: c_int) -> c_ulong {
+    G_TYPE_STRING
+}
+unsafe extern "C" fn vm_get_iter(m: P, iter: *mut TreeIter, path: P) -> c_int {
+    unsafe {
+        if path.is_null() || gtk_tree_path_get_depth(path) != 1 {
+            return 0;
+        }
+        let Some(idx) = first_index(path) else {
+            return 0;
+        };
+        let vm = &*(m as *const VirtualModel);
+        if idx >= vm.row_count {
+            return 0;
+        }
+        (*iter).stamp = vm.stamp;
+        (*iter).a = idx as P;
+        (*iter).b = NULL;
+        (*iter).c = NULL;
+        1
+    }
+}
+unsafe extern "C" fn vm_get_path(m: P, iter: *mut TreeIter) -> P {
+    unsafe {
+        let vm = &*(m as *const VirtualModel);
+        if (*iter).stamp != vm.stamp {
+            return NULL;
+        }
+        let idx = (*iter).a as usize;
+        if idx >= vm.row_count {
+            return NULL;
+        }
+        let Ok(i) = c_int::try_from(idx) else {
+            return NULL;
+        };
+        gtk_tree_path_new_from_indices(i, END_ARGS)
+    }
+}
+unsafe extern "C" fn vm_get_value(m: P, iter: *mut TreeIter, col: c_int, val: *mut GValue) {
+    unsafe {
+        g_value_init(val, G_TYPE_STRING);
+        let vm = &*(m as *const VirtualModel);
+        if (*iter).stamp != vm.stamp || col < 0 {
+            g_value_set_string(val, c"".as_ptr());
+            return;
+        }
+        let row = (*iter).a as usize;
+        if row >= vm.row_count {
+            g_value_set_string(val, c"".as_ptr());
+            return;
+        }
+        let wid = WidgetId(vm.widget_id);
+        let text = std::panic::catch_unwind(|| core::virtual_table_cell(wid, row, col as usize))
+            .unwrap_or_default();
+        g_value_set_string(val, cs(&text).as_ptr());
+    }
+}
+unsafe extern "C" fn vm_iter_next(m: P, iter: *mut TreeIter) -> c_int {
+    unsafe {
+        let vm = &*(m as *const VirtualModel);
+        if (*iter).stamp != vm.stamp {
+            return 0;
+        }
+        let next = ((*iter).a as usize).saturating_add(1);
+        if next >= vm.row_count {
+            (*iter).stamp = 0;
+            return 0;
+        }
+        (*iter).a = next as P;
+        1
+    }
+}
+unsafe extern "C" fn vm_iter_previous(m: P, iter: *mut TreeIter) -> c_int {
+    unsafe {
+        let vm = &*(m as *const VirtualModel);
+        if (*iter).stamp != vm.stamp {
+            return 0;
+        }
+        let cur = (*iter).a as usize;
+        if cur == 0 || cur > vm.row_count {
+            (*iter).stamp = 0;
+            return 0;
+        }
+        (*iter).a = (cur - 1) as P;
+        1
+    }
+}
+unsafe extern "C" fn vm_iter_children(m: P, iter: *mut TreeIter, parent: *mut TreeIter) -> c_int {
+    unsafe {
+        let vm = &*(m as *const VirtualModel);
+        if !parent.is_null() || vm.row_count == 0 {
+            return 0;
+        }
+        (*iter).stamp = vm.stamp;
+        (*iter).a = NULL;
+        (*iter).b = NULL;
+        (*iter).c = NULL;
+        1
+    }
+}
+unsafe extern "C" fn vm_iter_has_child(_m: P, _iter: *mut TreeIter) -> c_int {
+    0
+}
+unsafe extern "C" fn vm_iter_n_children(m: P, iter: *mut TreeIter) -> c_int {
+    unsafe {
+        if !iter.is_null() {
+            return 0;
+        }
+        (*(m as *const VirtualModel))
+            .row_count
+            .min(c_int::MAX as usize) as c_int
+    }
+}
+unsafe extern "C" fn vm_iter_nth_child(
+    m: P,
+    iter: *mut TreeIter,
+    parent: *mut TreeIter,
+    n: c_int,
+) -> c_int {
+    unsafe {
+        let vm = &*(m as *const VirtualModel);
+        if !parent.is_null() || n < 0 || (n as usize) >= vm.row_count {
+            return 0;
+        }
+        (*iter).stamp = vm.stamp;
+        (*iter).a = (n as usize) as P;
+        (*iter).b = NULL;
+        (*iter).c = NULL;
+        1
+    }
+}
+unsafe extern "C" fn vm_iter_parent(_m: P, _iter: *mut TreeIter, _child: *mut TreeIter) -> c_int {
+    0
+}
+unsafe extern "C" fn vm_iface_init(iface: P, _data: P) {
+    unsafe {
+        let i = &mut *(iface as *mut GtkTreeModelIface);
+        i.get_flags = Some(vm_get_flags);
+        i.get_n_columns = Some(vm_get_n_columns);
+        i.get_column_type = Some(vm_get_column_type);
+        i.get_iter = Some(vm_get_iter);
+        i.get_path = Some(vm_get_path);
+        i.get_value = Some(vm_get_value);
+        i.iter_next = Some(vm_iter_next);
+        i.iter_previous = Some(vm_iter_previous);
+        i.iter_children = Some(vm_iter_children);
+        i.iter_has_child = Some(vm_iter_has_child);
+        i.iter_n_children = Some(vm_iter_n_children);
+        i.iter_nth_child = Some(vm_iter_nth_child);
+        i.iter_parent = Some(vm_iter_parent);
+    }
+}
+
+unsafe fn virtual_model_type() -> c_ulong {
+    let cur = VMODEL_TYPE.with(|t| t.get());
+    if cur != 0 {
+        return cur;
+    }
+    unsafe {
+        let ty = g_type_register_static_simple(
+            G_TYPE_OBJECT,
+            c"RunguiVirtualModel".as_ptr(),
+            std::mem::size_of::<VirtualModelClass>() as c_uint,
+            None,
+            std::mem::size_of::<VirtualModel>() as c_uint,
+            None,
+            0,
+        );
+        let info = GInterfaceInfo {
+            interface_init: Some(vm_iface_init),
+            interface_finalize: None,
+            interface_data: NULL,
+        };
+        g_type_add_interface_static(ty, gtk_tree_model_get_type(), &info);
+        VMODEL_TYPE.with(|t| t.set(ty));
+        ty
+    }
+}
+
+unsafe fn new_virtual_model(id: WidgetId, row_count: usize, n_cols: usize) -> P {
+    unsafe {
+        let m = g_object_new(virtual_model_type(), std::ptr::null());
+        if !m.is_null() {
+            let stamp = VMODEL_STAMP.with(|s| {
+                let next = s.get().wrapping_add(1).max(1);
+                s.set(next);
+                next
+            });
+            let vm = &mut *(m as *mut VirtualModel);
+            vm.widget_id = id.0;
+            vm.row_count = row_count;
+            vm.n_cols = n_cols.max(1);
+            vm.stamp = stamp;
+        }
+        m
     }
 }
 
@@ -1517,7 +1750,8 @@ unsafe fn set_inner(id: WidgetId, w: &W, prop: &Prop) {
             Prop::MinSize(m) if w.kind == Kind::Window => set_min_size(w, m),
             Prop::Resizable(r) => set_resizable(id, w, *r),
             Prop::Columns(cols) if w.kind == Kind::Table => set_columns(id, w, cols),
-            Prop::Rows(rows) if w.kind == Kind::Table => set_rows(w, rows),
+            Prop::Rows(rows) if w.kind == Kind::Table => set_rows(id, w, rows),
+            Prop::VirtualRows(n) if w.kind == Kind::Table => set_virtual_rows(id, w, *n),
             Prop::Cell { row, col, text } if w.kind == Kind::Table => set_cell(w, *row, *col, text),
             Prop::SortIndicator(si) if w.kind == Kind::Table => set_sort_indicator(w, si),
             Prop::TreeRows(rows) if w.kind == Kind::Tree => set_tree_rows(w, rows),
@@ -1966,11 +2200,16 @@ unsafe fn set_resizable(id: WidgetId, w: &W, r: bool) {
 unsafe fn set_columns(id: WidgetId, w: &W, cols: &[Column]) {
     unsafe {
         let tv = w.inner;
+        gtk_tree_view_set_fixed_height_mode(tv, 0);
         let n = cols.len().max(1);
         let mut types = vec![G_TYPE_STRING; n];
         let store = gtk_list_store_newv(n as c_int, types.as_mut_ptr());
         gtk_tree_view_set_model(tv, store);
         g_object_unref(store);
+        upd(id, |x| {
+            x.ncols = cols.len();
+            x.virtual_model = false;
+        });
         for_each_glist(gtk_tree_view_get_columns(tv), |col| {
             gtk_tree_view_remove_column(tv, col);
         });
@@ -2004,10 +2243,40 @@ unsafe fn set_columns(id: WidgetId, w: &W, cols: &[Column]) {
     }
 }
 
-/// `Prop::Rows`.
-unsafe fn set_rows(w: &W, rows: &[Vec<String>]) {
+/// `Prop::VirtualRows`.
+unsafe fn set_virtual_rows(id: WidgetId, w: &W, count: usize) {
     unsafe {
-        with_detached_model(w.inner, |store| {
+        let tv = w.inner;
+        let ncols = get(id).map_or(0, |x| x.ncols);
+        let model = new_virtual_model(id, count, ncols);
+        if model.is_null() {
+            return;
+        }
+        // All columns from `set_columns` use `TREE_COL_FIXED`, so fixed-height mode makes GTK3
+        // query only visible rows instead of measuring every row in the model.
+        if ncols > 0 {
+            gtk_tree_view_set_fixed_height_mode(tv, 1);
+        }
+        gtk_tree_view_set_model(tv, model);
+        g_object_unref(model);
+        upd(id, |x| x.virtual_model = true);
+    }
+}
+
+/// `Prop::Rows`.
+unsafe fn set_rows(id: WidgetId, w: &W, rows: &[Vec<String>]) {
+    unsafe {
+        let tv = w.inner;
+        if get(id).is_some_and(|x| x.virtual_model) {
+            gtk_tree_view_set_fixed_height_mode(tv, 0);
+            let n = get(id).map_or(1, |x| x.ncols.max(1));
+            let mut types = vec![G_TYPE_STRING; n];
+            let store = gtk_list_store_newv(n as c_int, types.as_mut_ptr());
+            gtk_tree_view_set_model(tv, store);
+            g_object_unref(store);
+            upd(id, |x| x.virtual_model = false);
+        }
+        with_detached_model(tv, |store| {
             let ncols = usize::try_from(gtk_tree_model_get_n_columns(store)).unwrap_or(0);
             gtk_list_store_clear(store);
             for row in rows.iter() {

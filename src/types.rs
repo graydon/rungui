@@ -395,6 +395,29 @@ pub struct TreeRow {
     pub has_children: bool,
 }
 
+/// One node returned by a virtual [`crate::Tree`] data source (see [`crate::Tree::set_data_source`]).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct VirtualTreeItem {
+    /// Stable, non-zero application key that becomes the node's [`TreeNodeId`].
+    /// Entries with `key == 0` or duplicate keys are ignored.
+    pub key: u64,
+    /// Display label.
+    pub text: String,
+    /// Whether this node can be expanded (shows an expander arrow; its children are loaded lazily).
+    pub has_children: bool,
+}
+
+impl VirtualTreeItem {
+    /// Construct a virtual tree item with key, display text, and expandability flag.
+    pub fn new(key: u64, text: impl Into<String>, has_children: bool) -> VirtualTreeItem {
+        VirtualTreeItem {
+            key,
+            text: text.into(),
+            has_children,
+        }
+    }
+}
+
 /// Direction of a [`crate::Splitter`]: `Horizontal` puts the panes side by side (left | right,
 /// mirrored under RTL) with a vertical sash between them; `Vertical` stacks them (top / bottom).
 #[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]

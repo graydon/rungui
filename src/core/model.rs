@@ -114,14 +114,28 @@ impl Selection {
     }
 }
 
-/// Table model (rows are plain strings).
-#[derive(Clone, Debug, Default)]
+/// Virtual table cell provider: `(row, col) -> cell text`.
+pub type TableDataSource = Box<dyn FnMut(usize, usize) -> String>;
+/// Virtual tree children provider: `parent (None = roots) -> direct children`.
+pub type TreeDataSource = Box<dyn FnMut(Option<TreeNodeId>) -> Vec<VirtualTreeItem>>;
+
+/// Table model (either owned rows or a virtual row count + on-demand cell provider).
+#[derive(Default)]
 pub struct TableData {
     pub columns: Vec<Column>,
     pub rows: Vec<Vec<String>>,
+    /// When `Some(n)`, the table is in virtual mode with `n` rows fetched on demand.
+    pub virtual_count: Option<usize>,
+    pub data_source: Option<TableDataSource>,
     pub sort: Option<(usize, bool)>,
     pub sel: Selection,
     pub batch: Batch,
+}
+
+impl TableData {
+    pub fn row_count(&self) -> usize {
+        self.virtual_count.unwrap_or(self.rows.len())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -164,12 +178,13 @@ impl SplitData {
 
 static NEXT_TREE_NODE: AtomicU64 = AtomicU64::new(1);
 
-/// Tree model: an arena keyed by globally unique node ids.
-#[derive(Clone, Debug, Default)]
+/// Tree model: an arena keyed by globally unique node ids (or application keys in virtual mode).
+#[derive(Default)]
 pub struct TreeData {
     pub nodes: HashMap<u64, TreeNode>,
     pub roots: Vec<u64>,
     pub selected: Option<u64>,
+    pub data_source: Option<TreeDataSource>,
     pub batch: Batch,
 }
 
@@ -199,6 +214,63 @@ impl TreeData {
             l.insert(i, id);
         }
         id
+    }
+    /// Remove all descendants of `parent` (or all nodes if `parent` is `None`) without removing
+    /// `parent` itself. Returns the keys that were previously expanded so a refresh can restore them.
+    pub fn evict_children(&mut self, parent: Option<u64>) -> Vec<u64> {
+        let kids = match parent {
+            Some(p) => match self.nodes.get_mut(&p) {
+                Some(n) => std::mem::take(&mut n.children),
+                None => return vec![],
+            },
+            None => std::mem::take(&mut self.roots),
+        };
+        let mut expanded = vec![];
+        let mut stack = kids;
+        while let Some(i) = stack.pop() {
+            if let Some(n) = self.nodes.remove(&i) {
+                if n.expanded {
+                    expanded.push(i);
+                }
+                stack.extend(n.children);
+            }
+            if self.selected == Some(i) {
+                self.selected = None;
+            }
+        }
+        expanded
+    }
+    /// Populate the direct children of `parent` from a virtual data source, skipping key 0 and
+    /// keys already present elsewhere in the tree to guarantee acyclicity.
+    pub fn populate_virtual(&mut self, parent: Option<u64>, items: Vec<VirtualTreeItem>) {
+        if parent.is_some_and(|p| !self.nodes.contains_key(&p)) {
+            return;
+        }
+        let mut new_kids = Vec::with_capacity(items.len());
+        for item in items {
+            if item.key == 0 || self.nodes.contains_key(&item.key) {
+                continue;
+            }
+            self.nodes.insert(
+                item.key,
+                TreeNode {
+                    text: item.text,
+                    parent,
+                    children: vec![],
+                    expanded: false,
+                    has_children: item.has_children,
+                },
+            );
+            new_kids.push(item.key);
+        }
+        match parent {
+            Some(p) => {
+                if let Some(n) = self.nodes.get_mut(&p) {
+                    n.children = new_kids;
+                }
+            }
+            None => self.roots = new_kids,
+        }
     }
     /// Remove a node and its subtree; clears the selection if it was inside.
     pub fn remove(&mut self, id: u64) -> bool {
@@ -483,7 +555,7 @@ impl Node {
         match &self.data {
             NodeData::List(l) => l.items.len(),
             NodeData::Tabs(_) => self.children.len(),
-            NodeData::Table(t) => t.rows.len(),
+            NodeData::Table(t) => t.row_count(),
             _ => 0,
         }
     }
