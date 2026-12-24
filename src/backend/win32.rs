@@ -108,7 +108,6 @@ struct W {
     haccel: isize,
     /// Some accelerator changed since `haccel` was built (rebuilt before the next key is translated).
     accel_dirty: bool,
-    menubar: isize,
     client_req: Option<Size>,
     shown: bool,
     last_focus: HWND,
@@ -116,7 +115,6 @@ struct W {
     last_pos: Option<(i32, i32)>,
     // text controls
     readonly: bool,
-    placeholder: String,
     mono: bool,
     wrap: bool,
     // Table / Tree
@@ -163,14 +161,12 @@ impl W {
             tip_hwnd: 0,
             haccel: 0,
             accel_dirty: false,
-            menubar: 0,
             client_req: None,
             shown: false,
             last_focus: 0,
             min_size: Size::default(),
             last_pos: None,
             readonly: false,
-            placeholder: String::new(),
             mono: false,
             wrap: true,
             cols: vec![],
@@ -393,13 +389,20 @@ fn vk_for(key: &str) -> Option<u16> {
 
 // ------------------------------------------------------------------ DPI, fonts, measuring
 
+/// Standard Windows logical DPI (100% scaling).
+const DEFAULT_DPI: u32 = 96;
+/// `FIXED_PITCH | FF_MODERN` for monospace `LOGFONTW::lfPitchAndFamily`.
+const FIXED_PITCH_MODERN: u8 = 1 | 0x30;
+/// Fallback monospace pixel height when `SPI_GETNONCLIENTMETRICS` fails.
+const FALLBACK_MONO_HEIGHT: i32 = -12;
+
 fn dpi_of(id: WidgetId) -> u32 {
     st(|s| {
         let w = s.widgets.get(&id)?;
-        Some(s.widgets.get(&w.win).map_or(96, |x| x.dpi))
+        Some(s.widgets.get(&w.win).map_or(DEFAULT_DPI, |x| x.dpi))
     })
     .flatten()
-    .unwrap_or(96)
+    .unwrap_or(DEFAULT_DPI)
 }
 
 fn system_dpi() -> i32 {
@@ -408,68 +411,66 @@ fn system_dpi() -> i32 {
         let d = if dc != 0 {
             GetDeviceCaps(dc, LOGPIXELSY)
         } else {
-            96
+            DEFAULT_DPI as i32
         };
         if dc != 0 {
             ReleaseDC(0, dc);
         }
-        if d <= 0 { 96 } else { d }
+        if d <= 0 { DEFAULT_DPI as i32 } else { d }
     }
 }
 
-/// The UI font (system message font) for `dpi`, cached.
-fn font(dpi: u32) -> isize {
-    if let Some(f) = st(|s| s.fonts.get(&dpi).copied()).flatten() {
-        return f;
-    }
-    let f = unsafe {
+/// Query the system message font scaled to `dpi` (`None` if `SystemParametersInfoW` fails).
+fn system_message_logfont(dpi: u32) -> Option<LOGFONTW> {
+    unsafe {
         let mut ncm: NONCLIENTMETRICSW = std::mem::zeroed();
         ncm.cbSize = std::mem::size_of::<NONCLIENTMETRICSW>() as u32;
-        let ok = SystemParametersInfoW(
+        if SystemParametersInfoW(
             SPI_GETNONCLIENTMETRICS,
             ncm.cbSize,
             &mut ncm as *mut _ as *mut c_void,
             0,
-        );
-        let mut f = 0;
-        if ok != 0 {
-            let mut lf = ncm.lfMessageFont;
-            lf.lfHeight = (lf.lfHeight as i64 * dpi as i64 / system_dpi() as i64) as i32;
-            f = CreateFontIndirectW(&lf);
+        ) == 0
+        {
+            return None;
         }
+        let mut lf = ncm.lfMessageFont;
+        lf.lfHeight = (lf.lfHeight as i64 * dpi as i64 / system_dpi() as i64) as i32;
+        Some(lf)
+    }
+}
+
+fn cached_font(key: u32, build: impl FnOnce() -> isize) -> isize {
+    if let Some(f) = st(|s| s.fonts.get(&key).copied()).flatten() {
+        return f;
+    }
+    let f = build();
+    st(|s| s.fonts.insert(key, f));
+    f
+}
+
+/// The UI font (system message font) for `dpi`, cached.
+fn font(dpi: u32) -> isize {
+    cached_font(dpi, || unsafe {
+        let f = system_message_logfont(dpi).map_or(0, |lf| CreateFontIndirectW(&lf));
         if f == 0 {
             GetStockObject(DEFAULT_GUI_FONT)
         } else {
             f
         }
-    };
-    st(|s| s.fonts.insert(dpi, f));
-    f
+    })
 }
 
 /// Fixed-pitch font for `dpi` (Consolas when installed, else the system's fixed-pitch match), cached.
 fn mono_font(dpi: u32) -> isize {
-    let key = dpi | MONO_FONT_KEY;
-    if let Some(f) = st(|s| s.fonts.get(&key).copied()).flatten() {
-        return f;
-    }
-    let f = unsafe {
-        let mut ncm: NONCLIENTMETRICSW = std::mem::zeroed();
-        ncm.cbSize = std::mem::size_of::<NONCLIENTMETRICSW>() as u32;
-        let ok = SystemParametersInfoW(
-            SPI_GETNONCLIENTMETRICS,
-            ncm.cbSize,
-            &mut ncm as *mut _ as *mut c_void,
-            0,
-        );
-        let mut lf = ncm.lfMessageFont;
-        if ok == 0 {
-            lf = std::mem::zeroed();
-            lf.lfHeight = -12;
-        }
-        lf.lfHeight = (lf.lfHeight as i64 * dpi as i64 / system_dpi() as i64) as i32;
+    cached_font(dpi | MONO_FONT_KEY, || unsafe {
+        let mut lf = system_message_logfont(dpi).unwrap_or_else(|| {
+            let mut z: LOGFONTW = std::mem::zeroed();
+            z.lfHeight = (FALLBACK_MONO_HEIGHT as i64 * dpi as i64 / system_dpi() as i64) as i32;
+            z
+        });
         lf.lfWidth = 0;
-        lf.lfPitchAndFamily = 1 | 0x30; // FIXED_PITCH | FF_MODERN
+        lf.lfPitchAndFamily = FIXED_PITCH_MODERN;
         lf.lfFaceName = [0; 32];
         for (d, c) in lf.lfFaceName.iter_mut().zip("Consolas".encode_utf16()) {
             *d = c;
@@ -480,9 +481,7 @@ fn mono_font(dpi: u32) -> isize {
         } else {
             f
         }
-    };
-    st(|s| s.fonts.insert(key, f));
-    f
+    })
 }
 
 /// The font a widget should use: the UI font, or the fixed-pitch one for monospace text controls.
@@ -826,10 +825,13 @@ fn dispatch_message(msg: &MSG) {
                 if msg.message == WM_KEYDOWN && !muted() {
                     let target = id_of(msg.hwnd).and_then(|c| get(c, |w| (c, w.kind)));
                     if msg.wparam == VK_ESCAPE {
-                        // an open drop-down uses the key itself
-                        let dropped = matches!(target, Some((c, Kind::ComboBox))
-                            if get(c, |w| send(w.hwnd, CB_GETDROPPEDSTATE, 0, 0) != 0)
-                                .unwrap_or(false));
+                        // an open drop-down uses the key itself (read hwnd outside the S borrow)
+                        let combo_hwnd = match target {
+                            Some((c, Kind::ComboBox)) => get(c, |w| w.hwnd),
+                            _ => None,
+                        };
+                        let dropped =
+                            combo_hwnd.is_some_and(|h| send(h, CB_GETDROPPEDSTATE, 0, 0) != 0);
                         if !dropped {
                             let _ = catch_unwind(|| emit(id, Event::Cancel));
                         }
@@ -1337,10 +1339,9 @@ fn set_client_size(win: WidgetId, sz: Size) {
         Some((
             w.hwnd,
             w.dpi,
-            w.menubar != 0
-                || w.children
-                    .iter()
-                    .any(|c| s.widgets.get(c).is_some_and(|x| x.kind == Kind::MenuBar)),
+            w.children
+                .iter()
+                .any(|c| s.widgets.get(c).is_some_and(|x| x.kind == Kind::MenuBar)),
             s.fns,
         ))
     })
@@ -2054,10 +2055,10 @@ fn on_context_menu_message(id: WidgetId, w: WPARAM, l: LPARAM) {
 
 /// `WM_MOVE` of a window: report a real change of the position.
 fn on_move(id: WidgetId, h: HWND) {
-    if muted() {
+    if muted() || unsafe { IsIconic(h) } != 0 {
         return;
     }
-    let dpi = get(id, |x| x.dpi).unwrap_or(96);
+    let dpi = get(id, |x| x.dpi).unwrap_or(DEFAULT_DPI);
     let mut rc = RECT::default();
     unsafe {
         GetWindowRect(h, &mut rc);
@@ -2324,9 +2325,27 @@ fn rescale_columns(table: HWND, columns: usize, old_dpi: u32, new_dpi: u32) {
     }
     for col in 0..columns {
         let w = send(table, LVM_GETCOLUMNWIDTH, col, 0) as i64;
-        let scaled = w * i64::from(new_dpi) / i64::from(old_dpi);
-        send(table, LVM_SETCOLUMNWIDTH, col, scaled as isize);
+        if w > 0 {
+            let scaled = (w * i64::from(new_dpi) / i64::from(old_dpi)).max(1);
+            send(table, LVM_SETCOLUMNWIDTH, col, scaled as isize);
+        }
     }
+}
+
+/// Parse a finite number from a SpinBox edit field and clamp it to `range`.
+fn parse_spin_text(h: HWND, range: (f64, f64, f64)) -> Option<f64> {
+    let v = get_text(h, false).trim().replace(',', ".").parse::<f64>().ok()?;
+    v.is_finite().then(|| clamp_range(v, range))
+}
+
+fn clamp_range(v: f64, range: (f64, f64, f64)) -> f64 {
+    let lo = if range.0.is_finite() { range.0 } else { 0.0 };
+    let hi = if range.1.is_finite() {
+        range.1.max(lo)
+    } else {
+        lo
+    };
+    if v.is_finite() { v.clamp(lo, hi) } else { lo }
 }
 
 fn on_command(w: WPARAM, l: LPARAM) -> Option<LRESULT> {
@@ -2336,15 +2355,16 @@ fn on_command(w: WPARAM, l: LPARAM) -> Option<LRESULT> {
             return Some(0);
         }
         let cid = id_of(l)?;
-        let (kind, checked, range, text_h_) = get(cid, |x| (x.kind, x.checked, x.range, x.hwnd))?;
+        let (kind, checked, range, text_h_, multi) =
+            get(cid, |x| (x.kind, x.checked, x.range, x.hwnd, x.multi))?;
         match (kind, code) {
-            (Kind::Button, 0) => emit(cid, Event::Click),
-            (Kind::CheckBox, 0) => {
-                let on = send(l, BM_GETCHECK, 0, 0) == 1;
+            (Kind::Button, BN_CLICKED) => emit(cid, Event::Click),
+            (Kind::CheckBox, BN_CLICKED) => {
+                let on = send(l, BM_GETCHECK, 0, 0) == BST_CHECKED;
                 with_w(cid, |x| x.checked = on);
                 emit(cid, Event::Toggled(on));
             }
-            (Kind::RadioButton, 0) => {
+            (Kind::RadioButton, BN_CLICKED) => {
                 if !checked {
                     send(l, BM_SETCHECK, 1, 0);
                     with_w(cid, |x| x.checked = true);
@@ -2355,9 +2375,7 @@ fn on_command(w: WPARAM, l: LPARAM) -> Option<LRESULT> {
                 emit(cid, Event::Text(get_text(l, kind == Kind::TextArea)));
             }
             (Kind::SpinBox, EN_CHANGE) => {
-                let t = get_text(text_h_, false).trim().replace(',', ".");
-                if let Ok(v) = t.parse::<f64>() {
-                    let v = v.clamp(range.0.min(range.1), range.1.max(range.0));
+                if let Some(v) = parse_spin_text(text_h_, range) {
                     let old = get(cid, |x| x.value).unwrap_or(f64::NAN);
                     if v != old {
                         with_w(cid, |x| x.value = v);
@@ -2365,31 +2383,25 @@ fn on_command(w: WPARAM, l: LPARAM) -> Option<LRESULT> {
                     }
                 }
             }
-            (Kind::ComboBox, 1) => {
+            (Kind::ComboBox, CBN_SELCHANGE) => {
                 let i = send(l, CB_GETCURSEL, 0, 0);
                 let sel = if i < 0 { None } else { Some(i as usize) };
                 with_w(cid, |x| x.selected = sel);
                 emit(cid, Event::Selected(sel));
             }
-            (Kind::ListBox, 1) if get(cid, |x| x.multi).unwrap_or(false) => {
+            (Kind::ListBox, LBN_SELCHANGE) if multi => {
                 let rows = lb_selection(l);
                 with_w(cid, |x| x.last_multi = rows.clone());
                 emit(cid, Event::Selection(rows));
             }
-            (Kind::ListBox, 2) if get(cid, |x| x.multi).unwrap_or(false) => {
-                let i = send(l, LB_GETCARETINDEX, 0, 0);
-                if i >= 0 {
-                    emit(cid, Event::Activated(i as usize));
-                }
-            }
-            (Kind::ListBox, 1) => {
+            (Kind::ListBox, LBN_SELCHANGE) => {
                 let i = send(l, LB_GETCURSEL, 0, 0);
                 let sel = if i < 0 { None } else { Some(i as usize) };
                 with_w(cid, |x| x.selected = sel);
                 emit(cid, Event::Selected(sel));
             }
-            (Kind::ListBox, 2) => {
-                let i = send(l, LB_GETCURSEL, 0, 0);
+            (Kind::ListBox, LBN_DBLCLK) => {
+                let i = send(l, if multi { LB_GETCARETINDEX } else { LB_GETCURSEL }, 0, 0);
                 if i >= 0 {
                     emit(cid, Event::Activated(i as usize));
                 }
@@ -2407,19 +2419,26 @@ fn on_command(w: WPARAM, l: LPARAM) -> Option<LRESULT> {
 
 /// A menu item (menu bar, popup or accelerator) was chosen: emit `Click` / flip and emit `Toggled`.
 fn fire_menu_cmd(cmd: u16) {
-    if let Some(mid) = st(|s| s.by_cmd.get(&cmd).copied()).flatten() {
-        match get(mid, |x| x.kind) {
-            Some(Kind::CheckMenuItem) => {
-                let on = !get(mid, |x| x.checked).unwrap_or(false);
-                {
-                    let _m = MuteGuard::new();
-                    set_impl(mid, &Prop::Checked(on));
-                }
-                emit(mid, Event::Toggled(on));
+    let Some(mid) = st(|s| s.by_cmd.get(&cmd).copied()).flatten() else {
+        return;
+    };
+    let Some((kind, enabled, checked)) = get(mid, |x| (x.kind, x.enabled, x.checked)) else {
+        return;
+    };
+    if !enabled {
+        return;
+    }
+    match kind {
+        Kind::CheckMenuItem => {
+            let on = !checked;
+            {
+                let _m = MuteGuard::new();
+                set_impl(mid, &Prop::Checked(on));
             }
-            Some(Kind::MenuItem) => emit(mid, Event::Click),
-            _ => {}
+            emit(mid, Event::Toggled(on));
         }
+        Kind::MenuItem => emit(mid, Event::Click),
+        _ => {}
     }
 }
 
@@ -2471,9 +2490,9 @@ fn on_tab_changed(cid: WidgetId, tabs: HWND) {
 
 /// Notifications of a list view (`l` points at the notification, `hdr` is its header).
 fn on_table_notify(cid: WidgetId, hdr: &NMHDR, l: LPARAM) -> Option<LRESULT> {
-    let nm = unsafe { &*(l as *const NMLISTVIEW) };
     match hdr.code as i32 {
         LVN_ITEMCHANGED => {
+            let nm = unsafe { &*(l as *const NMLISTVIEW) };
             if nm.uChanged & LVIF_STATE != 0 && (nm.uNewState ^ nm.uOldState) & LVIS_SELECTED != 0 {
                 unsafe {
                     PostMessageW(msg_hwnd(), WM_SELCHECK, cid.0 as usize, 0);
@@ -2481,11 +2500,13 @@ fn on_table_notify(cid: WidgetId, hdr: &NMHDR, l: LPARAM) -> Option<LRESULT> {
             }
         }
         LVN_COLUMNCLICK => {
+            let nm = unsafe { &*(l as *const NMLISTVIEW) };
             if nm.iSubItem >= 0 {
                 emit(cid, Event::ColumnClicked(nm.iSubItem as usize));
             }
         }
         NM_DBLCLK => {
+            let nm = unsafe { &*(l as *const NMITEMACTIVATE) };
             if nm.iItem >= 0 {
                 emit(cid, Event::Activated(nm.iItem as usize));
             }
@@ -2525,7 +2546,7 @@ fn on_tree_notify(cid: WidgetId, hdr: &NMHDR, l: LPARAM) -> Option<LRESULT> {
             let nm = unsafe { &*(l as *const NMTREEVIEWW) };
             let h = hdr.hwndFrom;
             let childless = send(h, TVM_GETNEXTITEM, TVGN_CHILD, nm.itemNew.hItem) == 0;
-            if nm.action & 3 == TVE_EXPAND as u32 && childless {
+            if nm.action & TVE_ACTIONMASK == TVE_EXPAND as u32 && childless {
                 let _ = TREE_EXP
                     .try_with(|q| q.borrow_mut().push((cid, nm.itemNew.lParam as u64, true)));
                 unsafe {
@@ -2535,7 +2556,7 @@ fn on_tree_notify(cid: WidgetId, hdr: &NMHDR, l: LPARAM) -> Option<LRESULT> {
         }
         TVN_ITEMEXPANDEDW => {
             let nm = unsafe { &*(l as *const NMTREEVIEWW) };
-            let open = nm.action & 3 == TVE_EXPAND as u32;
+            let open = nm.action & TVE_ACTIONMASK == TVE_EXPAND as u32;
             // the app usually reacts by replacing the rows: deliver outside this notification
             let _ =
                 TREE_EXP.try_with(|q| q.borrow_mut().push((cid, nm.itemNew.lParam as u64, open)));
@@ -2580,14 +2601,14 @@ fn on_spin_delta(cid: WidgetId, l: LPARAM) {
     let Some((r, old, eh)) = get(cid, |x| (x.range, x.value, x.hwnd)) else {
         return;
     };
-    let step = if r.2 > 0.0 { r.2 } else { 1.0 };
+    let step = if r.2.is_finite() && r.2 > 0.0 {
+        r.2
+    } else {
+        1.0
+    };
     // the field may hold unparsed text: start from what is shown
-    let shown = get_text(eh, false)
-        .trim()
-        .replace(',', ".")
-        .parse::<f64>()
-        .unwrap_or(old);
-    let v = (shown + nm.iDelta as f64 * step).clamp(r.0.min(r.1), r.1.max(r.0));
+    let shown = parse_spin_text(eh, r).unwrap_or(old);
+    let v = clamp_range(shown + nm.iDelta as f64 * step, r);
     {
         let _m = MuteGuard::new();
         apply_value(cid, v);
@@ -2672,12 +2693,7 @@ fn spin_commit(id: WidgetId) {
     let Some((h, r, old)) = get(id, |x| (x.hwnd, x.range, x.value)) else {
         return;
     };
-    let parsed = get_text(h, false)
-        .trim()
-        .replace(',', ".")
-        .parse::<f64>()
-        .unwrap_or(old);
-    let v = parsed.clamp(r.0.min(r.1), r.1.max(r.0));
+    let v = parse_spin_text(h, r).unwrap_or_else(|| clamp_range(old, r));
     {
         let _m = MuteGuard::new();
         apply_value(id, v);
@@ -2913,29 +2929,80 @@ fn tree_activate_selected(id: WidgetId) {
     }
 }
 
-// ------------------------------------------------------------------ editing: wrap needs a new EDIT
+// ------------------------------------------------------------------ control recreation
+
+/// Replace a live child HWND when a creation-only Win32 style must change (EDIT word-wrap,
+/// LISTBOX multi-select, ListView `LVS_OWNERDATA`). Preserves z-order, font, enabled state,
+/// subclassing, tooltips, accessibility annotations, focus and bounds.
+fn recreate_control(
+    id: WidgetId,
+    ex: u32,
+    class: &str,
+    style: u32,
+    init_before_swap: impl FnOnce(HWND, HWND),
+    init_after_bounds: impl FnOnce(HWND),
+) -> Option<HWND> {
+    let (old, vis, enabled, has_tip, tip, parent, win) = get(id, |w| {
+        (
+            w.hwnd,
+            w.vis,
+            w.enabled,
+            w.has_tip,
+            String::from_utf16_lossy(&w.tip[..w.tip.len().saturating_sub(1)]),
+            w.parent,
+            w.win,
+        )
+    })?;
+    let phwnd = parent.and_then(|p| get(p, |x| x.hwnd))?;
+    let (inst, dpi) = (st(|s| s.inst).unwrap_or(0), dpi_of(id));
+    let full_style = if vis { style | WS_VISIBLE } else { style };
+    let new = create_window_raw(ex, class, full_style, phwnd, inst);
+    if new == 0 {
+        return None;
+    }
+    unsafe {
+        SetWindowPos(new, old, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+    send(new, WM_SETFONT, font_of(id, dpi) as usize, 1);
+    unsafe {
+        EnableWindow(new, enabled as BOOL);
+    }
+    subclass(new);
+    init_before_swap(old, new);
+    let had_focus = unsafe { GetFocus() } == old;
+    if has_tip {
+        remove_tooltip(win, old);
+    }
+    st(|s| {
+        s.by_hwnd.remove(&old);
+        s.by_hwnd.insert(new, id);
+        if let Some(w) = s.widgets.get_mut(&id) {
+            w.hwnd = new;
+            w.has_tip = false;
+        }
+    });
+    a11y::rehome(win, old, new);
+    unsafe {
+        DestroyWindow(old);
+        if had_focus {
+            SetFocus(new);
+            with_w(win, |w| w.last_focus = new);
+        }
+    }
+    if has_tip {
+        update_tooltip(id, &tip);
+    }
+    apply_bounds(id);
+    init_after_bounds(new);
+    Some(new)
+}
 
 /// WS_HSCROLL / ES_AUTOHSCROLL cannot be changed on a live EDIT control: build a new one with the
 /// right styles and move all state over.
 fn recreate_edit(id: WidgetId) {
-    let Some((old, wrap, vis, enabled, ro, has_tip, tip, parent)) = get(id, |w| {
-        (
-            w.hwnd,
-            w.wrap,
-            w.vis,
-            w.enabled,
-            w.readonly,
-            w.has_tip,
-            String::from_utf16_lossy(&w.tip[..w.tip.len().saturating_sub(1)]),
-            w.parent,
-        )
-    }) else {
+    let Some((old, wrap, ro)) = get(id, |w| (w.hwnd, w.wrap, w.readonly)) else {
         return;
     };
-    let Some(phwnd) = parent.and_then(|p| get(p, |x| x.hwnd)) else {
-        return;
-    };
-    let (inst, dpi) = (st(|s| s.inst).unwrap_or(0), dpi_of(id));
     let text = get_text(old, true);
     let (mut s0, mut s1) = (0u32, 0u32);
     send(
@@ -2949,66 +3016,21 @@ fn recreate_edit(id: WidgetId) {
     if !wrap {
         style |= ES_AUTOHSCROLL | WS_HSCROLL;
     }
-    if vis {
-        style |= WS_VISIBLE;
-    }
-    let new = create_window_raw(WS_EX_CLIENTEDGE, "EDIT", style, phwnd, inst);
-    if new == 0 {
-        return;
-    }
-    unsafe {
-        SetWindowPos(new, old, 0, 0, 10, 10, SWP_NOMOVE | SWP_NOACTIVATE);
-    }
-    send(new, WM_SETFONT, font_of(id, dpi) as usize, 1);
-    send(new, EM_SETLIMITTEXT, 0, 0);
-    send(new, EM_SETREADONLY, ro as usize, 0);
-    unsafe {
-        EnableWindow(new, enabled as BOOL);
-    }
-    subclass(new);
-    let had_focus = unsafe { GetFocus() } == old;
-    if has_tip {
-        // the tooltip tool is keyed by the old HWND
-        let win = get(id, |w| w.win).unwrap_or(id);
-        if let Some((owner, tiph)) = get(win, |w| (w.hwnd, w.tip_hwnd)) {
-            let ti = TOOLINFOW {
-                cbSize: std::mem::size_of::<TOOLINFOW>() as u32,
-                uFlags: TTF_IDISHWND,
-                hwnd: owner,
-                uId: old as usize,
-                rect: RECT::default(),
-                hinst: 0,
-                lpszText: null_mut(),
-                lParam: 0,
-                lpReserved: null_mut(),
-            };
-            send(tiph, TTM_DELTOOLW, 0, &ti as *const _ as isize);
-        }
-    }
-    st(|s| {
-        s.by_hwnd.remove(&old);
-        s.by_hwnd.insert(new, id);
-        if let Some(w) = s.widgets.get_mut(&id) {
-            w.hwnd = new;
-            w.has_tip = false;
-        }
-    });
-    if let Some(win) = get(id, |w| w.win) {
-        a11y::rehome(win, old, new);
-    }
-    unsafe {
-        DestroyWindow(old);
-        if had_focus {
-            SetFocus(new);
-        }
-    }
-    if has_tip {
-        update_tooltip(id, &tip);
-    }
-    // size first, then the text: wrapping is computed for the final width
-    apply_bounds(id);
-    set_text(new, &nl_in(&text));
-    send(new, EM_SETSEL, s0 as usize, s1 as isize);
+    recreate_control(
+        id,
+        WS_EX_CLIENTEDGE,
+        "EDIT",
+        style,
+        |_old, new| {
+            send(new, EM_SETLIMITTEXT, 0, 0);
+            send(new, EM_SETREADONLY, ro as usize, 0);
+        },
+        |new| {
+            // size first, then the text: wrapping is computed for the final width
+            set_text(new, &nl_in(&text));
+            send(new, EM_SETSEL, s0 as usize, s1 as isize);
+        },
+    );
 }
 
 // ------------------------------------------------------------------ splitter sash
@@ -3017,6 +3039,41 @@ unsafe extern "system" fn sash_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
     match catch_unwind(AssertUnwindSafe(|| sash_msg(h, m, w, l))) {
         Ok(Some(r)) => r,
         _ => unsafe { DefWindowProcW(h, m, w, l) },
+    }
+}
+
+fn sash_keydown(id: WidgetId, w: WPARAM, vertical: bool) -> Option<LRESULT> {
+    unsafe {
+        if muted() || GetKeyState(VK_CONTROL) < 0 {
+            return None;
+        }
+        let big = GetKeyState(VK_SHIFT) < 0;
+        let (prev, next) = if vertical {
+            (VK_UP, VK_DOWN)
+        } else {
+            (VK_LEFT, VK_RIGHT)
+        };
+        let key = match w {
+            VK_HOME => SashKey::Min,
+            VK_END => SashKey::Max,
+            k if k == prev => {
+                if big {
+                    SashKey::PrevLarge
+                } else {
+                    SashKey::Prev
+                }
+            }
+            k if k == next => {
+                if big {
+                    SashKey::NextLarge
+                } else {
+                    SashKey::Next
+                }
+            }
+            _ => return None,
+        };
+        emit(id, Event::SashKey(key));
+        Some(0)
     }
 }
 
@@ -3056,40 +3113,7 @@ fn sash_msg(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
             InvalidateRect(h, std::ptr::null(), 1);
             None
         },
-        // Arrow keys along the sash's axis (Shift = large step), Home and End. Other keys, and any
-        // chord with Ctrl, are not ours.
-        WM_KEYDOWN => unsafe {
-            if muted() || GetKeyState(VK_CONTROL) < 0 {
-                return None;
-            }
-            let big = GetKeyState(VK_SHIFT) < 0;
-            let (prev, next) = if vertical {
-                (VK_UP, VK_DOWN)
-            } else {
-                (VK_LEFT, VK_RIGHT)
-            };
-            let key = match w {
-                VK_HOME => SashKey::Min,
-                VK_END => SashKey::Max,
-                k if k == prev => {
-                    if big {
-                        SashKey::PrevLarge
-                    } else {
-                        SashKey::Prev
-                    }
-                }
-                k if k == next => {
-                    if big {
-                        SashKey::NextLarge
-                    } else {
-                        SashKey::Next
-                    }
-                }
-                _ => return None,
-            };
-            emit(id, Event::SashKey(key));
-            Some(0)
-        },
+        WM_KEYDOWN => sash_keydown(id, w, vertical),
         WM_LBUTTONDOWN => unsafe {
             SetFocus(h);
             let mut p = POINT::default();
@@ -3131,6 +3155,120 @@ fn sash_msg(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
 
 // ------------------------------------------------------------------ context menus
 
+/// Buffer accepted by `TVM_GETITEMRECT` (the `HTREEITEM` goes in the leading pointer-sized slot,
+/// and Win32 overwrites the struct with the resulting `RECT`).
+#[repr(C)]
+union TvItemRect {
+    rect: RECT,
+    item: isize,
+}
+
+fn context_menu_keyboard_pos(kind: Kind, h: HWND) -> POINT {
+    const MENU_OFFSET_PX: i32 = 8;
+    let mut pt = POINT {
+        x: MENU_OFFSET_PX,
+        y: MENU_OFFSET_PX,
+    };
+    unsafe {
+        match kind {
+            Kind::Table => {
+                let mut rc = RECT {
+                    left: LVIR_LABEL,
+                    ..RECT::default()
+                };
+                let i = send(h, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize);
+                if i >= 0 && send(h, LVM_GETITEMRECT, i as usize, &mut rc as *mut _ as isize) != 0 {
+                    pt = POINT {
+                        x: rc.left + MENU_OFFSET_PX,
+                        y: rc.bottom,
+                    };
+                }
+            }
+            Kind::Tree => {
+                let cur = send(h, TVM_GETNEXTITEM, TVGN_CARET, 0);
+                let mut buf = TvItemRect {
+                    rect: RECT::default(),
+                };
+                buf.item = cur;
+                if cur != 0 && send(h, TVM_GETITEMRECT, 1, &mut buf as *mut _ as isize) != 0 {
+                    let rc = buf.rect;
+                    pt = POINT {
+                        x: rc.left + MENU_OFFSET_PX,
+                        y: rc.bottom,
+                    };
+                }
+            }
+            _ => {}
+        }
+        ClientToScreen(h, &mut pt);
+    }
+    pt
+}
+
+fn context_menu_hit_select(id: WidgetId, kind: Kind, h: HWND, pt: POINT) {
+    let mut c = pt;
+    unsafe {
+        ScreenToClient(h, &mut c);
+    }
+    if kind == Kind::Table {
+        let mut ht = LVHITTESTINFO {
+            pt: c,
+            flags: 0,
+            iItem: -1,
+            iSubItem: 0,
+            iGroup: 0,
+        };
+        send(h, LVM_HITTEST, 0, &mut ht as *mut _ as isize);
+        if ht.iItem < 0 {
+            return;
+        }
+        let row = ht.iItem as usize;
+        let (multi, already) = get(id, |x| {
+            (
+                x.multi,
+                if x.multi {
+                    x.last_multi.contains(&row)
+                } else {
+                    x.last_sel == Some(row)
+                },
+            )
+        })
+        .unwrap_or((false, true));
+        if already {
+            return;
+        }
+        if multi {
+            {
+                let _m = MuteGuard::new();
+                set_impl(id, &Prop::Selection(&[row]));
+            }
+            emit(id, Event::Selection(vec![row]));
+        } else {
+            {
+                let _m = MuteGuard::new();
+                set_selection(id, Some(row));
+            }
+            emit(id, Event::Selected(Some(row)));
+        }
+    } else if kind == Kind::Tree {
+        let mut ht = TVHITTESTINFO {
+            pt: c,
+            flags: 0,
+            hItem: 0,
+        };
+        send(h, TVM_HITTEST, 0, &mut ht as *mut _ as isize);
+        if let Some(n) = tree_node_of(h, ht.hItem) {
+            if get(id, |x| x.last_tsel) != Some(Some(n)) {
+                {
+                    let _m = MuteGuard::new();
+                    tree_select(id, Some(n));
+                }
+                emit(id, Event::TreeSelected(Some(n)));
+            }
+        }
+    }
+}
+
 /// `WM_CONTEXTMENU` for widget `id` (`l` = screen position or -1 from the keyboard): select the
 /// item under the pointer in tables/trees, then tell the core. Returns true if a popup was shown.
 fn context_menu(id: WidgetId, l: LPARAM) -> bool {
@@ -3141,85 +3279,18 @@ fn context_menu(id: WidgetId, l: LPARAM) -> bool {
         return false;
     };
     let keyboard = (l as u32) == u32::MAX;
-    let mut pt = POINT {
-        x: (l & 0xFFFF) as u16 as i16 as i32,
-        y: ((l >> 16) & 0xFFFF) as u16 as i16 as i32,
-    };
-    unsafe {
-        if keyboard {
-            // at the selected item when there is one, else near the control's top-left
-            pt = POINT { x: 8, y: 8 };
-            let mut rc = RECT::default();
-            match kind {
-                Kind::Table => {
-                    let i = send(h, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize);
-                    rc.left = LVIR_LABEL;
-                    if i >= 0
-                        && send(h, LVM_GETITEMRECT, i as usize, &mut rc as *mut _ as isize) != 0
-                    {
-                        pt = POINT {
-                            x: rc.left + 8,
-                            y: rc.bottom,
-                        };
-                    }
-                }
-                Kind::Tree => {
-                    let cur = send(h, TVM_GETNEXTITEM, TVGN_CARET, 0);
-                    // TVM_GETITEMRECT takes the HTREEITEM in the first field of the RECT
-                    let mut raw = [0u8; 16];
-                    raw[..8].copy_from_slice(&cur.to_ne_bytes());
-                    if cur != 0 && send(h, TVM_GETITEMRECT, 1, raw.as_mut_ptr() as isize) != 0 {
-                        let r = |i: usize| {
-                            i32::from_ne_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap_or([0; 4]))
-                        };
-                        pt = POINT {
-                            x: r(0) + 8,
-                            y: r(3),
-                        };
-                    }
-                }
-                _ => {}
-            }
-            ClientToScreen(h, &mut pt);
-        } else if matches!(kind, Kind::Table | Kind::Tree) {
-            // right-click selects the row under the pointer (normal selection event first)
-            let mut c = pt;
-            ScreenToClient(h, &mut c);
-            if kind == Kind::Table {
-                let mut ht = LVHITTESTINFO {
-                    pt: c,
-                    flags: 0,
-                    iItem: -1,
-                    iSubItem: 0,
-                    iGroup: 0,
-                };
-                send(h, LVM_HITTEST, 0, &mut ht as *mut _ as isize);
-                if ht.iItem >= 0 && get(id, |x| x.last_sel) != Some(Some(ht.iItem as usize)) {
-                    {
-                        let _m = MuteGuard::new();
-                        set_selection(id, Some(ht.iItem as usize));
-                    }
-                    emit(id, Event::Selected(Some(ht.iItem as usize)));
-                }
-            } else {
-                let mut ht = TVHITTESTINFO {
-                    pt: c,
-                    flags: 0,
-                    hItem: 0,
-                };
-                send(h, TVM_HITTEST, 0, &mut ht as *mut _ as isize);
-                if let Some(n) = tree_node_of(h, ht.hItem) {
-                    if get(id, |x| x.last_tsel) != Some(Some(n)) {
-                        {
-                            let _m = MuteGuard::new();
-                            tree_select(id, Some(n));
-                        }
-                        emit(id, Event::TreeSelected(Some(n)));
-                    }
-                }
-            }
+    let pt = if keyboard {
+        context_menu_keyboard_pos(kind, h)
+    } else {
+        let pt = POINT {
+            x: (l & 0xFFFF) as u16 as i16 as i32,
+            y: ((l >> 16) & 0xFFFF) as u16 as i16 as i32,
+        };
+        if matches!(kind, Kind::Table | Kind::Tree) {
+            context_menu_hit_select(id, kind, h, pt);
         }
-    }
+        pt
+    };
     let mut cp = pt;
     unsafe {
         ScreenToClient(whwnd, &mut cp);
@@ -3586,8 +3657,7 @@ fn set_tooltip_prop(tg: &Target, t: &str) {
 
 /// `Prop::Placeholder`.
 fn set_placeholder(tg: &Target, t: &str) {
-    let Target { id, kind, h, .. } = *tg;
-    with_w(id, |w| w.placeholder = t.to_string());
+    let Target { kind, h, .. } = *tg;
     if matches!(kind, Kind::TextInput | Kind::PasswordInput) {
         let w = wide(t);
         send(h, EM_SETCUEBANNER, 1, w.as_ptr() as isize);
@@ -3847,6 +3917,9 @@ fn set_multi_selection(tg: &Target, rows: &[usize]) {
 
 /// `Prop::Date`.
 fn set_date(tg: &Target, d: &Date) {
+    if !d.is_valid() {
+        return;
+    }
     let t = SYSTEMTIME {
         year: d.year as u16,
         month: d.month as u16,
@@ -3876,88 +3949,28 @@ fn on_calendar_changed(cid: WidgetId, h: HWND) {
 /// Make the list box of `id` again with or without `LBS_EXTENDEDSEL` (its style cannot change).
 /// Items, font, size and focus carry over; the core pushes the selection right afterwards.
 fn recreate_listbox(id: WidgetId) {
-    let Some((old, multi, items, vis, enabled, has_tip, tip, parent)) = get(id, |w| {
-        (
-            w.hwnd,
-            w.multi,
-            w.items.clone(),
-            w.vis,
-            w.enabled,
-            w.has_tip,
-            String::from_utf16_lossy(&w.tip[..w.tip.len().saturating_sub(1)]),
-            w.parent,
-        )
-    }) else {
+    let Some((multi, items)) = get(id, |w| (w.multi, w.items.clone())) else {
         return;
     };
-    let Some(phwnd) = parent.and_then(|p| get(p, |x| x.hwnd)) else {
-        return;
-    };
-    let (inst, dpi) = (st(|s| s.inst).unwrap_or(0), dpi_of(id));
     let (_, spec_style, ex) = ctl_spec(Kind::ListBox).unwrap_or(("LISTBOX", 0, 0));
     let mut style = WS_CHILD | spec_style;
     if multi {
         style |= LBS_EXTENDEDSEL;
     }
-    if vis {
-        style |= WS_VISIBLE;
-    }
-    let new = create_window_raw(ex, "LISTBOX", style, phwnd, inst);
-    if new == 0 {
-        return;
-    }
-    unsafe {
-        SetWindowPos(new, old, 0, 0, 10, 10, SWP_NOMOVE | SWP_NOACTIVATE);
-    }
-    send(new, WM_SETFONT, font_of(id, dpi) as usize, 1);
-    unsafe {
-        EnableWindow(new, enabled as BOOL);
-    }
-    subclass(new);
-    let bytes: usize = items.iter().map(|i| i.len() * 2 + 2).sum();
-    send(new, LB_INITSTORAGE, items.len(), bytes as isize);
-    for it in &items {
-        send(new, LB_ADDSTRING, 0, wide(it).as_ptr() as isize);
-    }
-    let had_focus = unsafe { GetFocus() } == old;
-    if has_tip {
-        let win = get(id, |w| w.win).unwrap_or(id);
-        if let Some((owner, tiph)) = get(win, |w| (w.hwnd, w.tip_hwnd)) {
-            let ti = TOOLINFOW {
-                cbSize: std::mem::size_of::<TOOLINFOW>() as u32,
-                uFlags: TTF_IDISHWND,
-                hwnd: owner,
-                uId: old as usize,
-                rect: RECT::default(),
-                hinst: 0,
-                lpszText: null_mut(),
-                lParam: 0,
-                lpReserved: null_mut(),
-            };
-            send(tiph, TTM_DELTOOLW, 0, &ti as *const _ as isize);
-        }
-    }
-    st(|s| {
-        s.by_hwnd.remove(&old);
-        s.by_hwnd.insert(new, id);
-        if let Some(w) = s.widgets.get_mut(&id) {
-            w.hwnd = new;
-            w.has_tip = false;
-        }
-    });
-    if let Some(win) = get(id, |w| w.win) {
-        a11y::rehome(win, old, new);
-    }
-    unsafe {
-        DestroyWindow(old);
-        if had_focus {
-            SetFocus(new);
-        }
-    }
-    if has_tip {
-        update_tooltip(id, &tip);
-    }
-    apply_bounds(id);
+    recreate_control(
+        id,
+        ex,
+        "LISTBOX",
+        style,
+        |_old, new| {
+            let bytes: usize = items.iter().map(|i| i.len() * 2 + 2).sum();
+            send(new, LB_INITSTORAGE, items.len(), bytes as isize);
+            for it in &items {
+                send(new, LB_ADDSTRING, 0, wide(it).as_ptr() as isize);
+            }
+        },
+        |_| {},
+    );
 }
 
 /// `Prop::Selected`.

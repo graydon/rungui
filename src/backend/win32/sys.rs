@@ -714,6 +714,7 @@ unsafe extern "system" {
     pub fn GetKeyState(vk: i32) -> i16;
     pub fn DrawFocusRect(dc: isize, r: *const RECT) -> BOOL;
     pub fn IsWindowVisible(h: HWND) -> BOOL;
+    pub fn IsIconic(h: HWND) -> BOOL;
     pub fn GetWindowRect(h: HWND, r: *mut RECT) -> BOOL;
     pub fn SetTimer(h: HWND, id: usize, ms: u32, f: usize) -> usize;
     pub fn KillTimer(h: HWND, id: usize) -> BOOL;
@@ -835,6 +836,27 @@ unsafe extern "system" {
 }
 
 // notification codes and messages that were bare numbers in the backend
+pub const BN_CLICKED: u32 = 0;
+pub const CBN_SELCHANGE: u32 = 1;
+pub const LBN_SELCHANGE: u32 = 1;
+pub const LBN_DBLCLK: u32 = 2;
+pub const BST_CHECKED: isize = 1;
+pub const TVE_ACTIONMASK: u32 = (TVE_COLLAPSE | TVE_EXPAND) as u32;
+
+/// `NMITEMACTIVATE` (leading fields read for `NM_DBLCLK` on a ListView).
+#[repr(C)]
+pub struct NMITEMACTIVATE {
+    pub hdr: NMHDR,
+    pub iItem: i32,
+    pub iSubItem: i32,
+    pub uNewState: u32,
+    pub uOldState: u32,
+    pub uChanged: u32,
+    pub ptAction: POINT,
+    pub lParam: LPARAM,
+    pub uKeyFlags: u32,
+}
+
 pub const WM_VSCROLL: u32 = 0x115;
 pub const SB_THUMBPOSITION: usize = 4;
 /// `EN_CHANGE`: the text of an edit control changed.

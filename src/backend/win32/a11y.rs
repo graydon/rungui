@@ -72,14 +72,48 @@ const EVENT_OBJECT_DESCRIPTIONCHANGE: u32 = 0x800D;
 const EVENT_OBJECT_VALUECHANGE: u32 = 0x800E;
 const VT_I4: u16 = 3;
 const STATE_SYSTEM_INVISIBLE: i32 = 0x8000;
+const CHILDID_SELF: u32 = 0;
 
-/// `VARIANT` (16 bytes on both x86 and x64) holding a `VT_I4`.
+// `IAccPropServices` COM vtable slot indices (inherits IUnknown: 0..2).
+const APS_SET_HWND_PROP: usize = 6;
+const APS_SET_HWND_PROP_STR: usize = 7;
+const APS_CLEAR_HWND_PROPS: usize = 9;
+
+// MSAA `ROLE_SYSTEM_*` constants.
+const ROLE_SYSTEM_MENUBAR: i32 = 2;
+const ROLE_SYSTEM_WINDOW: i32 = 9;
+const ROLE_SYSTEM_MENUPOPUP: i32 = 11;
+const ROLE_SYSTEM_MENUITEM: i32 = 12;
+const ROLE_SYSTEM_PANE: i32 = 16;
+const ROLE_SYSTEM_GROUPING: i32 = 20;
+const ROLE_SYSTEM_SEPARATOR: i32 = 21;
+const ROLE_SYSTEM_TABLE: i32 = 24;
+const ROLE_SYSTEM_LINK: i32 = 30;
+const ROLE_SYSTEM_LIST: i32 = 33;
+const ROLE_SYSTEM_OUTLINE: i32 = 35;
+const ROLE_SYSTEM_PROPERTYPAGE: i32 = 38;
+const ROLE_SYSTEM_GRAPHIC: i32 = 40;
+const ROLE_SYSTEM_STATICTEXT: i32 = 41;
+const ROLE_SYSTEM_TEXT: i32 = 42;
+const ROLE_SYSTEM_PUSHBUTTON: i32 = 43;
+const ROLE_SYSTEM_CHECKBUTTON: i32 = 44;
+const ROLE_SYSTEM_RADIOBUTTON: i32 = 45;
+const ROLE_SYSTEM_COMBOBOX: i32 = 46;
+const ROLE_SYSTEM_PROGRESSBAR: i32 = 48;
+const ROLE_SYSTEM_SLIDER: i32 = 51;
+const ROLE_SYSTEM_SPINBUTTON: i32 = 52;
+const ROLE_SYSTEM_PAGETABLIST: i32 = 60;
+
+/// Win32 `VARIANT` (16 bytes on x86, 24 bytes on x64) holding a `VT_I4`.
 #[repr(C)]
 struct Variant {
     vt: u16,
     _pad: [u16; 3],
-    val: i64,
+    val: [isize; 2],
 }
+const _: () = assert!(
+    std::mem::size_of::<Variant>() == 8 + 2 * std::mem::size_of::<isize>()
+);
 
 type SetHwndProp = unsafe extern "system" fn(Obj, HWND, u32, u32, GUID, Variant) -> i32;
 type SetHwndPropStr = unsafe extern "system" fn(Obj, HWND, u32, u32, GUID, *const u16) -> i32;
@@ -134,29 +168,29 @@ fn service() -> Obj {
 fn msaa_role(r: A11yRole) -> i32 {
     use A11yRole as R;
     match r {
-        R::Window => 9,
-        R::Pane | R::Calendar => 16, // MSAA has no calendar role
-        R::Group => 20,
-        R::Splitter => 21,
-        R::Table => 24,
-        R::Link => 30,
-        R::ListBox => 33,
-        R::Tree => 35,
-        R::TabPanel => 38,
-        R::Image => 40,
-        R::Label => 41,
-        R::TextInput | R::PasswordInput | R::MultilineTextInput => 42,
-        R::Button => 43,
-        R::CheckBox => 44,
-        R::RadioButton => 45,
-        R::ComboBox => 46,
-        R::ProgressBar => 48,
-        R::Slider => 51,
-        R::SpinButton => 52,
-        R::TabList => 60,
-        R::MenuBar => 2,
-        R::Menu => 11,
-        R::MenuItem | R::MenuItemCheckBox => 12,
+        R::Window => ROLE_SYSTEM_WINDOW,
+        R::Pane | R::Calendar => ROLE_SYSTEM_PANE, // MSAA has no calendar role
+        R::Group => ROLE_SYSTEM_GROUPING,
+        R::Splitter => ROLE_SYSTEM_SEPARATOR,
+        R::Table => ROLE_SYSTEM_TABLE,
+        R::Link => ROLE_SYSTEM_LINK,
+        R::ListBox => ROLE_SYSTEM_LIST,
+        R::Tree => ROLE_SYSTEM_OUTLINE,
+        R::TabPanel => ROLE_SYSTEM_PROPERTYPAGE,
+        R::Image => ROLE_SYSTEM_GRAPHIC,
+        R::Label => ROLE_SYSTEM_STATICTEXT,
+        R::TextInput | R::PasswordInput | R::MultilineTextInput => ROLE_SYSTEM_TEXT,
+        R::Button => ROLE_SYSTEM_PUSHBUTTON,
+        R::CheckBox => ROLE_SYSTEM_CHECKBUTTON,
+        R::RadioButton => ROLE_SYSTEM_RADIOBUTTON,
+        R::ComboBox => ROLE_SYSTEM_COMBOBOX,
+        R::ProgressBar => ROLE_SYSTEM_PROGRESSBAR,
+        R::Slider => ROLE_SYSTEM_SLIDER,
+        R::SpinButton => ROLE_SYSTEM_SPINBUTTON,
+        R::TabList => ROLE_SYSTEM_PAGETABLIST,
+        R::MenuBar => ROLE_SYSTEM_MENUBAR,
+        R::Menu => ROLE_SYSTEM_MENUPOPUP,
+        R::MenuItem | R::MenuItemCheckBox => ROLE_SYSTEM_MENUITEM,
     }
 }
 
@@ -230,103 +264,107 @@ fn desired(window: WidgetId) -> Vec<(WidgetId, HWND, Props)> {
 
 unsafe fn set_str(svc: Obj, hwnd: HWND, prop: GUID, v: &str) {
     let w = wide(v);
-    unsafe { vt::<SetHwndPropStr>(svc, 7)(svc, hwnd, OBJID_CLIENT as u32, 0, prop, w.as_ptr()) };
+    unsafe {
+        vt::<SetHwndPropStr>(svc, APS_SET_HWND_PROP_STR)(
+            svc,
+            hwnd,
+            OBJID_CLIENT as u32,
+            CHILDID_SELF,
+            prop,
+            w.as_ptr(),
+        );
+    }
 }
 unsafe fn set_i4(svc: Obj, hwnd: HWND, prop: GUID, v: i32) {
     let var = Variant {
         vt: VT_I4,
         _pad: [0; 3],
-        val: v as i64,
+        val: [v as isize, 0],
     };
-    unsafe { vt::<SetHwndProp>(svc, 6)(svc, hwnd, OBJID_CLIENT as u32, 0, prop, var) };
+    unsafe {
+        vt::<SetHwndProp>(svc, APS_SET_HWND_PROP)(
+            svc,
+            hwnd,
+            OBJID_CLIENT as u32,
+            CHILDID_SELF,
+            prop,
+            var,
+        );
+    }
 }
 unsafe fn clear(svc: Obj, hwnd: HWND, prop: GUID) {
-    unsafe { vt::<ClearHwndProps>(svc, 9)(svc, hwnd, OBJID_CLIENT as u32, 0, &prop, 1) };
+    unsafe {
+        vt::<ClearHwndProps>(svc, APS_CLEAR_HWND_PROPS)(
+            svc,
+            hwnd,
+            OBJID_CLIENT as u32,
+            CHILDID_SELF,
+            &prop,
+            1,
+        );
+    }
+}
+
+struct SyncCtx {
+    svc: Obj,
+    hwnd: HWND,
+    notify: bool,
+}
+
+impl SyncCtx {
+    unsafe fn field<T: PartialEq>(
+        &self,
+        prop: GUID,
+        ev: u32,
+        old: &Option<T>,
+        new: &Option<T>,
+        apply: impl FnOnce(&T),
+    ) {
+        if old == new {
+            return;
+        }
+        unsafe {
+            match new {
+                Some(v) => apply(v),
+                None => clear(self.svc, self.hwnd, prop),
+            }
+            if self.notify && ev != 0 {
+                NotifyWinEvent(ev, self.hwnd, OBJID_CLIENT, CHILDID_SELF as i32);
+            }
+        }
+    }
 }
 
 /// Bring one HWND's annotations from `old` to `new`; `notify` raises the matching WinEvents.
 unsafe fn sync(svc: Obj, hwnd: HWND, old: &Props, new: &Props, notify: bool) {
-    unsafe fn text(
-        svc: Obj,
-        hwnd: HWND,
-        prop: GUID,
-        ev: u32,
-        old: &Option<String>,
-        new: &Option<String>,
-        notify: bool,
-    ) {
-        if old == new {
-            return;
-        }
-        unsafe {
-            match new {
-                Some(v) => set_str(svc, hwnd, prop, v),
-                None => clear(svc, hwnd, prop),
-            }
-            if notify {
-                NotifyWinEvent(ev, hwnd, OBJID_CLIENT, 0);
-            }
-        }
-    }
-    unsafe fn int(
-        svc: Obj,
-        hwnd: HWND,
-        prop: GUID,
-        ev: u32,
-        old: Option<i32>,
-        new: Option<i32>,
-        notify: bool,
-    ) {
-        if old == new {
-            return;
-        }
-        unsafe {
-            match new {
-                Some(v) => set_i4(svc, hwnd, prop, v),
-                None => clear(svc, hwnd, prop),
-            }
-            if notify {
-                NotifyWinEvent(ev, hwnd, OBJID_CLIENT, 0);
-            }
-        }
-    }
+    let cx = SyncCtx { svc, hwnd, notify };
     unsafe {
-        text(
-            svc,
-            hwnd,
-            PROP_NAME,
-            EVENT_OBJECT_NAMECHANGE,
-            &old.name,
-            &new.name,
-            notify,
-        );
-        text(
-            svc,
-            hwnd,
+        cx.field(PROP_NAME, EVENT_OBJECT_NAMECHANGE, &old.name, &new.name, |v| {
+            set_str(svc, hwnd, PROP_NAME, v)
+        });
+        cx.field(
             PROP_DESCRIPTION,
             EVENT_OBJECT_DESCRIPTIONCHANGE,
             &old.desc,
             &new.desc,
-            notify,
+            |v| set_str(svc, hwnd, PROP_DESCRIPTION, v),
         );
-        text(
-            svc,
-            hwnd,
+        cx.field(
             PROP_VALUE,
             EVENT_OBJECT_VALUECHANGE,
             &old.value,
             &new.value,
-            notify,
+            |v| set_str(svc, hwnd, PROP_VALUE, v),
         );
-        int(svc, hwnd, PROP_ROLE, 0, old.role, new.role, false);
-        int(
-            svc,
-            hwnd,
+        cx.field(PROP_ROLE, 0, &old.role, &new.role, |v| {
+            set_i4(svc, hwnd, PROP_ROLE, *v)
+        });
+        cx.field(
             PROP_STATE,
             EVENT_OBJECT_STATECHANGE,
-            old.state,
-            new.state,
-            notify,
+            &old.state,
+            &new.state,
+            |v| set_i4(svc, hwnd, PROP_STATE, *v),
         );
     }
 }
@@ -364,17 +402,22 @@ pub(super) fn apply(window: WidgetId) {
 /// Remove the annotations of `hwnds` (call before the windows are destroyed).
 pub(super) fn forget(window: WidgetId, hwnds: &[HWND]) {
     let svc = SERVICE.with(|s| s.get()) as Obj;
-    APPLIED.with(|a| {
+    let removed: Vec<(HWND, Props)> = APPLIED.with(|a| {
         let mut a = a.borrow_mut();
-        let Some(m) = a.get_mut(&window) else { return };
-        for h in hwnds {
-            if let Some(old) = m.remove(h) {
-                if !svc.is_null() {
-                    unsafe { sync(svc, *h, &old, &Props::default(), false) };
-                }
-            }
-        }
+        let Some(m) = a.get_mut(&window) else {
+            return vec![];
+        };
+        hwnds
+            .iter()
+            .filter_map(|h| m.remove(h).map(|old| (*h, old)))
+            .collect()
     });
+    if !svc.is_null() {
+        let none = Props::default();
+        for (h, old) in removed {
+            unsafe { sync(svc, h, &old, &none, false) };
+        }
+    }
 }
 
 /// Remove every annotation of `window` (call before the window is destroyed).
@@ -382,8 +425,9 @@ pub(super) fn forget_window(window: WidgetId) {
     let svc = SERVICE.with(|s| s.get()) as Obj;
     if let Some(m) = APPLIED.with(|a| a.borrow_mut().remove(&window)) {
         if !svc.is_null() {
+            let none = Props::default();
             for (h, old) in m {
-                unsafe { sync(svc, h, &old, &Props::default(), false) };
+                unsafe { sync(svc, h, &old, &none, false) };
             }
         }
     }
@@ -392,17 +436,20 @@ pub(super) fn forget_window(window: WidgetId) {
 /// The HWND of a widget was replaced: move its annotations to the new one.
 pub(super) fn rehome(window: WidgetId, old: HWND, new: HWND) {
     let svc = SERVICE.with(|s| s.get()) as Obj;
-    APPLIED.with(|a| {
+    let moved = APPLIED.with(|a| {
         let mut a = a.borrow_mut();
-        let Some(m) = a.get_mut(&window) else { return };
-        if let Some(p) = m.remove(&old) {
-            if !svc.is_null() {
-                unsafe {
-                    sync(svc, old, &p, &Props::default(), false);
-                    sync(svc, new, &Props::default(), &p, false);
-                }
-            }
-            m.insert(new, p);
-        }
+        let m = a.get_mut(&window)?;
+        let p = m.remove(&old)?;
+        m.insert(new, p.clone());
+        Some(p)
     });
+    if let Some(p) = moved {
+        if !svc.is_null() {
+            let none = Props::default();
+            unsafe {
+                sync(svc, old, &p, &none, false);
+                sync(svc, new, &none, &p, false);
+            }
+        }
+    }
 }
