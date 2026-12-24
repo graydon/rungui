@@ -242,10 +242,13 @@ fn hbox_expand_align_and_resize() {
     assert_eq!(rect(*a).y, (100 - 16) / 2);
     assert_eq!(rect(*b).h, 100);
 
+    let win_pushes = widget(win.id()).unwrap().bounds_pushes;
     mock::resize_window(win.id(), 200, 60);
     assert_eq!(rect(*b).x + rect(*b).w, 200);
     assert_eq!(rect(*b).h, 60);
     assert_eq!(win.size(), (200, 60));
+    // A user resize to a valid size must not echo Prop::Bounds back to the window.
+    assert_eq!(widget(win.id()).unwrap().bounds_pushes, win_pushes);
 }
 
 #[test]

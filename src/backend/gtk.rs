@@ -332,7 +332,10 @@ unsafe extern "C" fn resized_idle(d: P) -> c_int {
             )
         };
         if cw > 1 && ch > 1 && (cw, ch) != w.emitted {
-            upd(id, |w| w.emitted = (cw, ch));
+            upd(id, |w| {
+                w.emitted = (cw, ch);
+                w.client = (cw, ch);
+            });
             core::event(id, Event::Resized { w: cw, h: ch });
         }
     }
@@ -2238,7 +2241,13 @@ unsafe fn set_columns(id: WidgetId, w: &W, cols: &[Column]) {
         });
         for (i, c) in cols.iter().enumerate() {
             let col = gtk_tree_view_column_new();
-            gtk_tree_view_column_set_title(col, cs(&c.title).as_ptr());
+            // GTK parses `_` as a mnemonic in column titles unless doubled.
+            let title = if c.title.contains('_') {
+                c.title.replace('_', "__")
+            } else {
+                c.title.clone()
+            };
+            gtk_tree_view_column_set_title(col, cs(&title).as_ptr());
             let r = gtk_cell_renderer_text_new();
             let xalign: f32 = match c.align {
                 ColumnAlign::Left => 0.0,

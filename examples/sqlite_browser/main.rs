@@ -1104,6 +1104,7 @@ fn main() {
     let root = VBox::new(win);
     root.set_padding(6);
     root.set_spacing(6);
+    root.set_expand(1.0);
 
     // Top toolbar
     let toolbar = HBox::new(root);
@@ -1139,15 +1140,16 @@ fn main() {
     let grid_tab = VBox::new(p_grid);
     grid_tab.set_padding(6);
     grid_tab.set_spacing(6);
+    grid_tab.set_expand(1.0);
+    let grid_info = Label::new(grid_tab, "");
     let grid_bar = HBox::new(grid_tab);
     grid_bar.set_spacing(6);
-    let grid_info = Label::new(grid_bar, "");
-    grid_info.set_expand(1.0);
     Label::new(grid_bar, "Edit col:");
     let edit_col_combo = ComboBox::new(grid_bar);
     edit_col_combo.set_min_size(120, 0);
     let btn_edit_cell = Button::new(grid_bar, "Edit Cell...");
     let btn_delete_row = Button::new(grid_bar, "Delete Row");
+    Spacer::new(grid_bar);
     let grid_table = Table::new(grid_tab);
     grid_table.set_expand(1.0);
 
@@ -1163,13 +1165,13 @@ fn main() {
     let sql_bar = HBox::new(sql_top);
     sql_bar.set_spacing(6);
     let sql_presets = ComboBox::new(sql_bar);
-    sql_presets.set_min_size(240, 0);
+    sql_presets.set_min_size(220, 0);
     let preset_titles: Vec<&str> = PRESET_QUERIES.iter().map(|(t, _)| *t).collect();
     sql_presets.set_items(&preset_titles);
     sql_presets.set_selected(Some(0));
     let btn_run_sql = Button::new(sql_bar, "Run SQL");
-    let sql_status = Label::new(sql_bar, "Ready — choose a preset or write any SQLite query.");
-    sql_status.set_expand(1.0);
+    Spacer::new(sql_bar);
+    let sql_status = Label::new(sql_top, "Ready — choose a preset or write any SQLite query.");
     let sql_editor = TextArea::new(sql_top);
     sql_editor.set_monospace(true);
     sql_editor.set_expand(1.0);
@@ -1184,6 +1186,7 @@ fn main() {
     let p_schema = tabs.add_page("Schema & Inspector");
     let inspector_box = VBox::new(p_schema);
     inspector_box.set_padding(6);
+    inspector_box.set_expand(1.0);
     let inspector = RichText::new(inspector_box);
     inspector.set_expand(1.0);
 
@@ -1192,13 +1195,14 @@ fn main() {
     let chart_tab = VBox::new(p_chart);
     chart_tab.set_padding(6);
     chart_tab.set_spacing(6);
+    chart_tab.set_expand(1.0);
     let chart_bar = HBox::new(chart_tab);
     chart_bar.set_spacing(8);
     Label::new(chart_bar, "Column:");
     let chart_combo = ComboBox::new(chart_bar);
     chart_combo.set_min_size(140, 0);
-    let chart_stats = Label::new(chart_bar, "");
-    chart_stats.set_expand(1.0);
+    Spacer::new(chart_bar);
+    let chart_stats = Label::new(chart_tab, "");
     let chart_canvas = Canvas::new(chart_tab);
     chart_canvas.set_expand(1.0);
 

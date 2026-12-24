@@ -220,6 +220,7 @@ fn main() {
 
     let root = VBox::new(win);
     root.set_spacing(6);
+    root.set_expand(1.0);
 
     // Toolbar
     let bar = HBox::new(root);

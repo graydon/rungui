@@ -1369,6 +1369,11 @@ fn set_client_size(win: WidgetId, sz: Size) {
     with_w(win, |w| w.client_req = Some(sz));
     let (cw, ch) = (px(sz.w.max(1), dpi), px(sz.h.max(1), dpi));
     unsafe {
+        let mut cur = RECT::default();
+        GetClientRect(h, &mut cur);
+        if cur.right - cur.left == cw && cur.bottom - cur.top == ch {
+            return;
+        }
         let mut rc = RECT {
             left: 0,
             top: 0,

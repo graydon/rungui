@@ -178,6 +178,10 @@ pub fn event(id: WidgetId, ev: Event) {
                     let same = win.client == sz;
                     win.client = sz;
                     win.explicit_size = true;
+                    // The backend already has this client size; recording it in `n.bounds` keeps
+                    // `layout::compute` from echoing `Prop::Bounds` back to the window during a
+                    // live user resize (which fights the WM / AppKit / Win32 drag loop).
+                    n.bounds = Rect::new(0, 0, sz.w, sz.h);
                     if !same {
                         r.dirty_layout.insert(id);
                     }

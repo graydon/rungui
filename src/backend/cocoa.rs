@@ -2426,6 +2426,13 @@ fn set_visible(id: WidgetId, e: &Entry, v: bool) {
 /// Set the client size around the top-left corner (frame origins are bottom-left based and
 /// GNUstep keeps the bottom-left fixed, which would make the window jump).
 fn resize_window(win: Id, w: f64, h: f64) {
+    let cv = idm!(win, "contentView");
+    if !cv.is_null() {
+        let cur = rect_of!(cv, "frame");
+        if (cur.w - w).abs() < 0.5 && (cur.h - h).abs() < 0.5 {
+            return;
+        }
+    }
     let f = rect_of!(win, "frame");
     vm!(win, "setContentSize:", NSSize: NSSize { w, h });
     vm!(win, "setFrameTopLeftPoint:", NSPoint: NSPoint { x: f.x, y: f.y + f.h });

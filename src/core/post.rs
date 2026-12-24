@@ -157,7 +157,11 @@ pub fn flush_canvases() {
 
 /// Compute and apply layout for one window now.
 pub fn layout_window(w: WidgetId) {
-    let jobs = with(|r| layout::compute(r, w)).unwrap_or_default();
+    let jobs = with(|r| {
+        r.dirty_layout.remove(&w);
+        layout::compute(r, w)
+    })
+    .unwrap_or_default();
     for (id, prop) in jobs {
         B::set(id, &prop);
     }

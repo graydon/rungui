@@ -19,6 +19,7 @@ fn main() {
     quit.on_click(App::quit);
 
     let root = VBox::new(win);
+    root.set_expand(1.0);
     let status = Label::new(root, "Ready");
     let tabs = Tabs::new(root);
     tabs.set_expand(1.0);
