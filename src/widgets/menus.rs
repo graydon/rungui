@@ -2,6 +2,19 @@
 
 use super::*;
 
+fn set_accel(id: WidgetId, a: &str) {
+    core::set(
+        id,
+        false,
+        |n| {
+            if let Some(m) = n.menu_item_mut() {
+                m.accel = a.to_string()
+            }
+        },
+        Prop::Accel(a),
+    );
+}
+
 impl MenuBar {
     /// The menu bar of `window` (a window has one).
     pub fn new(window: impl Into<WidgetId>) -> MenuBar {
@@ -29,16 +42,7 @@ impl MenuItem {
     }
     /// e.g. "Ctrl+S" (Ctrl is Command on macOS), "F5", "Alt+Enter".
     pub fn set_accel(&self, a: &str) {
-        core::set(
-            self.id(),
-            false,
-            |n| {
-                if let Some(m) = n.menu_item_mut() {
-                    m.accel = a.to_string()
-                }
-            },
-            Prop::Accel(a),
-        );
+        set_accel(self.id(), a)
     }
     /// Change the item's text.
     pub fn set_text(&self, t: &str) {
@@ -66,16 +70,11 @@ impl CheckMenuItem {
     }
     /// Set the keyboard accelerator, e.g. "Ctrl+Shift+S" (empty removes it).
     pub fn set_accel(&self, a: &str) {
-        core::set(
-            self.id(),
-            false,
-            |n| {
-                if let Some(m) = n.menu_item_mut() {
-                    m.accel = a.to_string()
-                }
-            },
-            Prop::Accel(a),
-        );
+        set_accel(self.id(), a)
+    }
+    /// Change the item's text.
+    pub fn set_text(&self, t: &str) {
+        set_text(self.id(), t, false)
     }
 }
 impl MenuSeparator {

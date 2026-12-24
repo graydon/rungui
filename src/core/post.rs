@@ -1,6 +1,6 @@
 //! Cross-thread post queue and the idle flush (layout + accessibility).
 
-use super::{REG, flush_models, guarded, wake_answered, with};
+use super::{REG, flush_models, guarded, lock_unpoison, wake_answered, with};
 use crate::backend::{Backend, Native as B};
 use crate::layout;
 use crate::types::WidgetId;
@@ -35,10 +35,7 @@ pub fn post(f: impl FnOnce() + Send + 'static) {
     let target = if own {
         me
     } else {
-        UI_THREAD
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .unwrap_or(me)
+        lock_unpoison(&UI_THREAD).unwrap_or(me)
     };
     post_to(target, f);
 }
@@ -46,7 +43,7 @@ pub fn post(f: impl FnOnce() + Send + 'static) {
 /// Queue `f` for a specific UI thread.
 pub fn post_to(target: std::thread::ThreadId, f: impl FnOnce() + Send + 'static) {
     let need_wake = {
-        let mut queues = QUEUES.lock().unwrap_or_else(|e| e.into_inner());
+        let mut queues = lock_unpoison(&QUEUES);
         let q = queues
             .get_or_insert_with(HashMap::new)
             .entry(target)
@@ -65,9 +62,7 @@ pub fn drain_posted() {
     wake_answered();
     let me = std::thread::current().id();
     // clear the flag before reading the queue, so a closure posted after the read wakes us again
-    let batch = QUEUES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+    let batch = lock_unpoison(&QUEUES)
         .as_mut()
         .and_then(|m| m.get_mut(&me))
         .map(|q| {
@@ -81,10 +76,13 @@ pub fn drain_posted() {
     flush();
 }
 
+/// Bound cascading layout/a11y passes during a single flush.
+const MAX_FLUSH_PASSES: usize = 4;
+
 /// Apply pending layout and notify the backend of accessibility changes. Also available as `App::update()`.
 pub fn flush() {
     flush_models();
-    for _ in 0..4 {
+    for _ in 0..MAX_FLUSH_PASSES {
         let (lay, a11y) = match with(|r| {
             r.scheduled = false;
             (

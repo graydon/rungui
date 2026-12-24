@@ -34,7 +34,12 @@ fn sane_range(min: f64, max: f64, step: f64) -> (f64, f64, f64) {
     let max = if max.is_finite() {
         max.max(min)
     } else {
-        min.max(min + 100.0)
+        let fallback = min + 100.0;
+        if fallback.is_finite() {
+            fallback.max(min)
+        } else {
+            min
+        }
     };
     (
         min,
@@ -55,7 +60,11 @@ fn set_range(id: WidgetId, min: f64, max: f64, step: f64) {
         |n| {
             if let Some(r) = n.range_mut() {
                 r.range = (min, max, step);
-                r.value = r.value.clamp(min, max);
+                r.value = if r.value.is_finite() {
+                    r.value.clamp(min, max)
+                } else {
+                    min
+                };
             }
         },
         Prop::Range { min, max, step },
@@ -106,25 +115,23 @@ value_methods!(SpinBox);
 impl Slider {
     /// A slider over `min..=max` with step 1, starting at `min`.
     pub fn new(parent: impl Into<WidgetId>, min: f64, max: f64) -> Slider {
-        let s = make(Slider::from_id, Kind::Slider, parent, |n| {
+        make(Slider::from_id, Kind::Slider, parent, |n| {
             if let Some(r) = n.range_mut() {
-                r.range = sane_range(min, max, 1.0)
+                r.range = sane_range(min, max, 1.0);
+                r.value = r.range.0;
             }
-        });
-        s.set_value(min);
-        s
+        })
     }
 }
 impl SpinBox {
     /// A spin box over `min..=max` changing by `step`, starting at `min`.
     pub fn new(parent: impl Into<WidgetId>, min: f64, max: f64, step: f64) -> SpinBox {
-        let s = make(SpinBox::from_id, Kind::SpinBox, parent, |n| {
+        make(SpinBox::from_id, Kind::SpinBox, parent, |n| {
             if let Some(r) = n.range_mut() {
-                r.range = sane_range(min, max, step)
+                r.range = sane_range(min, max, step);
+                r.value = r.range.0;
             }
-        });
-        s.set_value(min);
-        s
+        })
     }
 }
 

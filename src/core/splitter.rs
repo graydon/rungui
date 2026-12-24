@@ -1,12 +1,12 @@
 //! Splitter behaviour: pane bookkeeping, position changes, and sash events.
 
-use super::events::Ev;
+use super::events::{Ev, fire};
 use super::lifecycle::create;
 use super::model::Node;
 use super::model::SplitData;
 use super::post::layout_window;
 use super::props::read;
-use super::{Registry, guarded, take_error, wake, wake_if_scheduled, with};
+use super::{Registry, take_error, wake, wake_if_scheduled, with};
 use crate::backend::{Backend, Event, Kind, Native as B, Prop, SashKey};
 use crate::layout;
 use crate::types::*;
@@ -69,20 +69,7 @@ pub fn split_set(id: WidgetId, want: i32, user: bool) {
     if !user || new == old || !laid {
         return;
     }
-    let cb = with(|r| {
-        r.nodes
-            .get_mut(&id)
-            .and_then(|n| n.cbs.remove(&Ev::SashMoved))
-    })
-    .flatten();
-    if let Some(mut cb) = cb {
-        guarded(|| cb(&Event::SashDragged(new)));
-        with(|r| {
-            if let Some(n) = r.nodes.get_mut(&id) {
-                n.cbs.entry(Ev::SashMoved).or_insert(cb);
-            }
-        });
-    }
+    fire(id, Ev::SashMoved, &Event::SashDragged(new));
     wake_if_scheduled();
 }
 

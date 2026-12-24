@@ -23,14 +23,44 @@ pub struct LayoutProps {
     pub cols: usize,
 }
 
+/// Default layout parameters for containers and numeric widgets.
+const DEFAULT_SPACING: i32 = 6;
+const DEFAULT_CONTAINER_PADDING: i32 = 10;
+const DEFAULT_GRID_COLS: usize = 2;
+const DEFAULT_RANGE: (f64, f64, f64) = (0.0, 100.0, 1.0);
+const PROGRESS_RANGE: (f64, f64, f64) = (0.0, 1.0, 0.01);
+
 /// Batch-update state of a table or tree: while `freeze` > 0, backend pushes are deferred and
-/// merged into `pending`.
+/// accumulated as exact dirty flags (so e.g. changing selection + sort indicator does not rebuild
+/// all rows).
 #[derive(Clone, Debug, Default)]
 pub struct Batch {
     pub freeze: u32,
-    pub pending: Option<Data>,
-    /// Cells changed since the last push while `pending` is `Data::TableCells`.
+    pub cols: bool,
+    pub rows: bool,
+    pub sel: bool,
+    pub sort: bool,
+    pub tree_rows: bool,
+    /// Cells changed since the last push (used when `!cols && !rows`).
     pub cells: Vec<(usize, usize)>,
+}
+
+impl Batch {
+    pub fn is_dirty(&self) -> bool {
+        self.cols || self.rows || self.sel || self.sort || self.tree_rows || !self.cells.is_empty()
+    }
+    /// Take all pending dirty flags and changed cells, keeping `freeze` intact.
+    pub fn take_dirty(&mut self) -> Batch {
+        Batch {
+            freeze: 0,
+            cols: std::mem::take(&mut self.cols),
+            rows: std::mem::take(&mut self.rows),
+            sel: std::mem::take(&mut self.sel),
+            sort: std::mem::take(&mut self.sort),
+            tree_rows: std::mem::take(&mut self.tree_rows),
+            cells: std::mem::take(&mut self.cells),
+        }
+    }
 }
 
 /// The selected items of a list box or table. Without `multi` there is at most one.
@@ -395,8 +425,8 @@ impl NodeData {
             Kind::Slider | Kind::SpinBox | Kind::ProgressBar => NodeData::Range(RangeData {
                 value: 0.0,
                 range: match kind {
-                    Kind::ProgressBar => (0.0, 1.0, 0.01),
-                    _ => (0.0, 100.0, 1.0),
+                    Kind::ProgressBar => PROGRESS_RANGE,
+                    _ => DEFAULT_RANGE,
                 },
                 indeterminate: false,
             }),
@@ -507,9 +537,9 @@ impl Node {
                 min: Size::default(),
                 fixed: None,
                 cell: None,
-                spacing: 6,
-                padding: if boxy { 10 } else { 0 },
-                cols: 2,
+                spacing: DEFAULT_SPACING,
+                padding: if boxy { DEFAULT_CONTAINER_PADDING } else { 0 },
+                cols: DEFAULT_GRID_COLS,
             },
             cbs: HashMap::new(),
             context_menu: None,

@@ -175,8 +175,13 @@ pub fn take_error() -> Option<Error> {
     LAST_ERR.try_with(|c| c.borrow_mut().take()).ok().flatten()
 }
 
+/// Acquire a mutex, recovering from poison so panicking callbacks never wedge the toolkit.
+pub(super) fn lock_unpoison<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Run user code, containing panics (unwinding through native frames would abort the process).
-fn guarded(f: impl FnOnce()) {
+pub(super) fn guarded(f: impl FnOnce()) {
     let _ = catch_unwind(AssertUnwindSafe(f));
 }
 
@@ -213,7 +218,7 @@ pub fn init(app_name: &str) -> Result<()> {
         let _ = REG.try_with(|c| *c.borrow_mut() = None);
         return Err(e);
     }
-    *UI_THREAD.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::thread::current().id());
+    *lock_unpoison(&UI_THREAD) = Some(std::thread::current().id());
     Ok(())
 }
 

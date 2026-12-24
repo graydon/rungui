@@ -272,6 +272,7 @@ fn remove_nodes(id: WidgetId) -> Vec<WidgetId> {
         }
         r.dirty_layout.retain(|w| r.nodes.contains_key(w));
         r.dirty_a11y.retain(|w| r.nodes.contains_key(w));
+        r.dirty_models.retain(|w| r.nodes.contains_key(w));
         natives
     })
     .unwrap_or_default()

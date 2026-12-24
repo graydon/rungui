@@ -143,8 +143,11 @@ pub fn event(id: WidgetId, ev: Event) {
                     n.tree_mut()?.nodes.get_mut(x)?.expanded = *b;
                 }
                 Event::Value(v) => {
+                    if !v.is_finite() {
+                        return None;
+                    }
                     if let Some(r) = n.range_mut() {
-                        r.value = *v
+                        r.value = v.clamp(r.range.0, r.range.1.max(r.range.0));
                     }
                 }
                 Event::DateChanged(d) => {
@@ -213,7 +216,7 @@ pub fn event(id: WidgetId, ev: Event) {
 }
 
 /// Take the callback out, call it with no borrows held, put it back unless replaced.
-fn fire(id: WidgetId, key: Ev, ev: &Event) {
+pub(super) fn fire(id: WidgetId, key: Ev, ev: &Event) {
     let cb = with(|r| r.nodes.get_mut(&id).and_then(|n| n.cbs.remove(&key))).flatten();
     if let Some(mut cb) = cb {
         guarded(|| cb(ev));
@@ -244,20 +247,7 @@ fn context_menu_event(id: WidgetId, x: i32, y: i32, ev: &Event) {
     .flatten();
     let Some(target) = target else { return };
     // the app may rebuild/enable items (or even attach a different menu) before it is shown
-    let cb = with(|r| {
-        r.nodes
-            .get_mut(&target)
-            .and_then(|n| n.cbs.remove(&Ev::ContextMenu))
-    })
-    .flatten();
-    if let Some(mut cb) = cb {
-        guarded(|| cb(ev));
-        with(|r| {
-            if let Some(n) = r.nodes.get_mut(&target) {
-                n.cbs.entry(Ev::ContextMenu).or_insert(cb);
-            }
-        });
-    }
+    fire(target, Ev::ContextMenu, ev);
     let menu = read(target, |n| n.context_menu).flatten();
     if let Some(m) = menu {
         let win = with(|r| r.window_of(target)).flatten();

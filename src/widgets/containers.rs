@@ -63,7 +63,7 @@ impl Grid {
     /// A grid that auto-flows its children into `cols` columns (or place them with `set_cell`).
     pub fn new(parent: impl Into<WidgetId>, cols: usize) -> Grid {
         make(Grid::from_id, Kind::Grid, parent, |n| {
-            n.lay.cols = cols.max(1)
+            n.lay.cols = cols.clamp(1, MAX_CELL)
         })
     }
     /// Place an existing child of this grid in an explicit cell.

@@ -76,6 +76,7 @@ impl Window {
     /// Move the window's outer frame to screen position (x, y) in logical pixels. Some platforms
     /// (Wayland, some window managers) ignore this.
     pub fn set_position(&self, x: i32, y: i32) {
+        let (x, y) = (x.clamp(-MAX_PX, MAX_PX), y.clamp(-MAX_PX, MAX_PX));
         core::set(
             self.id(),
             false,
