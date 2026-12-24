@@ -194,7 +194,12 @@ impl TreeData {
         if parent.is_some_and(|p| !self.nodes.contains_key(&p)) {
             return 0;
         }
-        let id = NEXT_TREE_NODE.fetch_add(1, Ordering::Relaxed);
+        let id = loop {
+            let cand = NEXT_TREE_NODE.fetch_add(1, Ordering::Relaxed);
+            if cand != 0 && !self.nodes.contains_key(&cand) {
+                break cand;
+            }
+        };
         self.nodes.insert(
             id,
             TreeNode {
@@ -308,11 +313,15 @@ impl TreeData {
             None => &self.roots,
         }
     }
-    /// Pre-order flattening of all nodes.
+    /// Pre-order flattening of all nodes (cycle-safe).
     pub fn flatten(&self) -> Vec<TreeRow> {
         let mut out = Vec::with_capacity(self.nodes.len());
+        let mut seen = std::collections::HashSet::with_capacity(self.nodes.len());
         let mut stack: Vec<(u64, u32)> = self.roots.iter().rev().map(|r| (*r, 0)).collect();
         while let Some((id, depth)) = stack.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
             let Some(n) = self.nodes.get(&id) else {
                 continue;
             };
@@ -323,7 +332,7 @@ impl TreeData {
                 expanded: n.expanded,
                 has_children: n.has_children || !n.children.is_empty(),
             });
-            stack.extend(n.children.iter().rev().map(|c| (*c, depth + 1)));
+            stack.extend(n.children.iter().rev().map(|c| (*c, depth.saturating_add(1))));
         }
         out
     }

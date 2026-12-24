@@ -72,6 +72,8 @@ enum Tag {
     Tree,
     Popup,
     Calendar,
+    Canvas,
+    RichText,
 }
 
 #[derive(Clone, Copy)]
@@ -596,8 +598,12 @@ impl Fuzz {
             26 => (MenuSeparator::new(p).id(), Tag::MenuSeparator),
             27 => (Table::new(p).id(), Tag::Table),
             28 => (Tree::new(p).id(), Tag::Tree),
-            _ if self.coin(2) => (Calendar::new(p).id(), Tag::Calendar),
-            _ => (PopupMenu::new().id(), Tag::Popup),
+            _ => match self.u8() % 4 {
+                0 => (Calendar::new(p).id(), Tag::Calendar),
+                1 => (Canvas::new(p).id(), Tag::Canvas),
+                2 => (RichText::new(p).id(), Tag::RichText),
+                _ => (PopupMenu::new().id(), Tag::Popup),
+            },
         };
         let _ = last_error();
         if id != WidgetId::DEAD {
@@ -980,6 +986,78 @@ impl Fuzz {
                 c.on_change(move |_| h());
             }
             29 => self.modal(),
+            30 => {
+                let c = Canvas::from_id(self.of(&[Tag::Canvas]));
+                let col = Color::rgba(self.u8(), self.u8(), self.u8(), self.u8());
+                let (x, y, w, h) = (
+                    self.float() as f32,
+                    self.float() as f32,
+                    self.float() as f32,
+                    self.float() as f32,
+                );
+                let txt = self.string();
+                match self.u8() % 4 {
+                    0 => c.draw(|p| {
+                        p.clear(col);
+                        p.fill_rect(x, y, w, h, col);
+                        p.stroke_rounded_rect(x, y, w, h, 4.0, Color::BLACK, 1.5);
+                        p.line(0.0, 0.0, x, y, Color::BLUE, 1.0);
+                        p.fill_circle(x, y, 8.0, Color::GREEN);
+                        p.text(x, y, &txt, Color::BLACK, 11.0, self.coin(2));
+                    }),
+                    1 => {
+                        c.on_paint(move |p, pw, ph| {
+                            p.clear(Color::WHITE);
+                            p.fill_rect(0.0, 0.0, (pw / 2) as f32, (ph / 2) as f32, col);
+                        });
+                        c.redraw();
+                    }
+                    2 => c.clear(),
+                    _ => {
+                        let h1 = self.hook();
+                        c.on_mouse_down(move |_, _, _| h1());
+                        let h2 = self.hook();
+                        c.on_mouse_up(move |_, _, _| h2());
+                        let h3 = self.hook();
+                        c.on_mouse_move(move |_, _| h3());
+                    }
+                }
+                let _ = c.commands();
+            }
+            31 => {
+                let rt = RichText::from_id(self.of(&[Tag::RichText]));
+                let s = self.string();
+                match self.u8() % 5 {
+                    0 => {
+                        let mut doc = RichDoc::new();
+                        doc.heading(1, &s)
+                            .paragraph(&s)
+                            .code_block(&s)
+                            .link("go", "gemini://example/");
+                        rt.set_doc(&doc);
+                    }
+                    1 => rt.append(
+                        &s,
+                        TextStyle::new()
+                            .bold()
+                            .fg(Color::rgb(self.u8(), self.u8(), self.u8()))
+                            .scale(self.float() as f32),
+                    ),
+                    2 => rt.set_wrap(self.coin(2)),
+                    3 => {
+                        rt.scroll_to_bottom();
+                        rt.scroll_to_top();
+                    }
+                    _ => {
+                        let h = self.hook();
+                        rt.on_link(move |_| h());
+                        if self.coin(3) {
+                            rt.clear();
+                        }
+                    }
+                }
+                let _ = (rt.text(), rt.wrap(), rt.spans().len());
+            }
             _ => {
                 let id = self.any_id();
                 let _ = Widget(id).native_handle();
@@ -1163,7 +1241,27 @@ impl Fuzz {
                 let h = self.hook();
                 tr.on_expand(move |_, _| h());
             }
-            _ => {}
+            _ => {
+                if self.coin(2) {
+                    let count = usize::from(self.u8()) * 100;
+                    t.set_data_source(count, |r, c| format!("v{r}:{c}"));
+                    t.set_virtual_row_count(count / 2);
+                    t.refresh_rows();
+                    let _ = (t.is_virtual(), t.row_count(), t.cell(0, 0));
+                } else {
+                    tr.set_data_source(|parent| match parent {
+                        None => vec![
+                            VirtualTreeItem::new(1, "vroot", true),
+                            VirtualTreeItem::new(2, "vleaf", false),
+                        ],
+                        Some(TreeNodeId(1)) => vec![VirtualTreeItem::new(10, "vchild", false)],
+                        _ => vec![],
+                    });
+                    tr.set_expanded(TreeNodeId(1), self.coin(2));
+                    tr.refresh();
+                    let _ = tr.is_virtual();
+                }
+            }
         }
     }
 

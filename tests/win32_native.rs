@@ -1207,3 +1207,84 @@ fn calendar_holds_and_reports_a_date() {
     assert_logged(&log, "2032-2-29");
     assert_eq!(cal.date(), Date::new(2032, 2, 29).unwrap());
 }
+
+#[test]
+fn virtual_views_canvas_and_rich_text() {
+    let app = new_app("win32-native-extensions");
+    let win = Window::new("extensions");
+    win.set_size(640, 480);
+    let col = VBox::new(win);
+
+    // 1. Virtual Table with 100,000 rows (LVS_OWNERDATA)
+    let tbl = Table::new(col);
+    tbl.set_expand(1.0);
+    tbl.set_columns(&[Column::new("ID").width(80), Column::new("Label").width(180)]);
+    tbl.set_data_source(100_000, |r, c| {
+        if c == 0 {
+            format!("#{r}")
+        } else {
+            format!("Row {r}")
+        }
+    });
+
+    // 2. Virtual Tree
+    let tree = Tree::new(col);
+    tree.set_expand(1.0);
+    tree.set_data_source(|parent| match parent {
+        None => vec![
+            VirtualTreeItem::new(1, "Root", true),
+            VirtualTreeItem::new(2, "Leaf", false),
+        ],
+        Some(TreeNodeId(1)) => vec![VirtualTreeItem::new(10, "Child", false)],
+        _ => vec![],
+    });
+    tree.set_expanded(TreeNodeId(1), true);
+
+    // 3. Canvas with on_paint and mouse events
+    let canvas = Canvas::new(col);
+    canvas.set_min_size(200, 120);
+    let painted = Rc::new(RefCell::new(false));
+    let p_flag = painted.clone();
+    canvas.on_paint(move |p, w, h| {
+        *p_flag.borrow_mut() = w > 0 && h > 0;
+        p.clear(Color::WHITE);
+        p.fill_rounded_rect(8.0, 8.0, 80.0, 40.0, 6.0, Color::BLUE);
+        p.stroke_rect(8.0, 8.0, 80.0, 40.0, Color::BLACK, 1.0);
+        p.polyline(&[(10.0, 90.0), (50.0, 60.0), (100.0, 80.0)], Color::GREEN, 2.0);
+        p.fill_circle(140.0, 50.0, 20.0, Color::ORANGE);
+        p.text(12.0, 14.0, "Win32 Canvas", Color::WHITE, 11.0, false);
+    });
+    let log: Log = Rc::default();
+    let l = log.clone();
+    canvas.on_mouse_down(move |x, y, b| l.borrow_mut().push(format!("md:{x},{y},{b:?}")));
+
+    // 4. RichText with RichDoc + append + wrap
+    let rt = RichText::new(col);
+    rt.set_expand(1.0);
+    let mut doc = RichDoc::new();
+    doc.heading(1, "Heading")
+        .paragraph("Body text.")
+        .code_block("SELECT 1;")
+        .link("Example", "gemini://example/");
+    rt.set_doc(&doc);
+    rt.append("\nMore", TextStyle::new().bold().fg(Color::RED));
+    rt.set_wrap(false);
+    rt.set_wrap(true);
+    rt.scroll_to_bottom();
+    rt.scroll_to_top();
+
+    win.show();
+    App::update();
+    let hc = hwnd(canvas.native_handle());
+    assert_eq!(class_of(hc), "RunguiCanvas");
+    assert_eq!(tbl.row_count(), 100_000);
+    assert_eq!(tbl.cell(99_999, 1), "Row 99999");
+    assert_eq!(tree.len(), 3);
+    assert!(*painted.borrow());
+
+    in_loop(app, move || unsafe {
+        const WM_LBUTTONDOWN: u32 = 0x0201;
+        SendMessageW(hc, WM_LBUTTONDOWN, 1, make_lparam(25, 30));
+    });
+    assert!(log.borrow().iter().any(|s| s.starts_with("md:")));
+}

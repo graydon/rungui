@@ -219,6 +219,9 @@ unsafe fn menubar_height(w: &W) -> i32 {
 unsafe fn select_flat_row(tv: P, selw: P, idx: usize, scroll: bool) {
     let Ok(i) = c_int::try_from(idx) else { return };
     unsafe {
+        if gtk_tree_view_get_model(tv).is_null() {
+            return;
+        }
         let path = gtk_tree_path_new_from_indices(i, END_ARGS);
         if !path.is_null() {
             gtk_tree_selection_select_path(selw, path);
