@@ -227,7 +227,15 @@ pub const BUTTONS_NONE: c_int = 0;
 pub const GRAVITY_NORTH_WEST: c_int = 1;
 pub const COLORSPACE_RGB: c_int = 0;
 pub const BUTTON_PRIMARY: c_uint = 1;
+pub const BUTTON_MIDDLE: c_uint = 2;
 pub const BUTTON_SECONDARY: c_uint = 3;
+pub const GTK_TEXT_WINDOW_WIDGET: c_int = 1;
+pub const GTK_TEXT_WINDOW_TEXT: c_int = 2;
+pub const PANGO_STYLE_ITALIC: c_int = 2;
+pub const PANGO_WEIGHT_BOLD: c_int = 700;
+pub const PANGO_UNDERLINE_SINGLE: c_int = 1;
+pub const CAIRO_FONT_SLANT_NORMAL: c_int = 0;
+pub const CAIRO_FONT_WEIGHT_NORMAL: c_int = 0;
 // GdkEventMask bits
 pub const EV_POINTER_MOTION: c_int = 1 << 2;
 pub const EV_BUTTON_MOTION: c_int = 1 << 4;
@@ -630,4 +638,76 @@ unsafe extern "C" {
     pub fn gtk_window_get_position(w: P, x: *mut c_int, y: *mut c_int);
     pub fn gtk_viewport_set_shadow_type(v: P, t: c_int);
     pub fn gtk_bin_get_child(b: P) -> P;
+
+    // ---- Canvas (GtkDrawingArea + Cairo)
+    pub fn gtk_drawing_area_new() -> P;
+    pub fn cairo_save(cr: P);
+    pub fn cairo_restore(cr: P);
+    pub fn cairo_set_source_rgba(cr: P, r: c_double, g: c_double, b: c_double, a: c_double);
+    pub fn cairo_paint(cr: P);
+    pub fn cairo_rectangle(cr: P, x: c_double, y: c_double, w: c_double, h: c_double);
+    pub fn cairo_arc(
+        cr: P,
+        xc: c_double,
+        yc: c_double,
+        r: c_double,
+        angle1: c_double,
+        angle2: c_double,
+    );
+    pub fn cairo_new_sub_path(cr: P);
+    pub fn cairo_close_path(cr: P);
+    pub fn cairo_move_to(cr: P, x: c_double, y: c_double);
+    pub fn cairo_line_to(cr: P, x: c_double, y: c_double);
+    pub fn cairo_set_line_width(cr: P, w: c_double);
+    pub fn cairo_fill(cr: P);
+    pub fn cairo_stroke(cr: P);
+    pub fn cairo_clip(cr: P);
+    pub fn cairo_translate(cr: P, tx: c_double, ty: c_double);
+    pub fn cairo_scale(cr: P, sx: c_double, sy: c_double);
+    pub fn cairo_select_font_face(
+        cr: P,
+        family: *const c_char,
+        slant: c_int,
+        weight: c_int,
+    );
+    pub fn cairo_set_font_size(cr: P, size: c_double);
+    pub fn cairo_show_text(cr: P, utf8: *const c_char);
+    pub fn gdk_cairo_set_source_pixbuf(cr: P, pixbuf: P, x: c_double, y: c_double);
+
+    // ---- RichText (GtkTextView + GtkTextTag)
+    pub fn gtk_text_view_set_cursor_visible(tv: P, setting: c_int);
+    pub fn gtk_text_view_set_left_margin(tv: P, m: c_int);
+    pub fn gtk_text_view_set_right_margin(tv: P, m: c_int);
+    pub fn gtk_text_view_set_top_margin(tv: P, m: c_int);
+    pub fn gtk_text_view_set_bottom_margin(tv: P, m: c_int);
+    pub fn gtk_text_view_window_to_buffer_coords(
+        tv: P,
+        win: c_int,
+        wx: c_int,
+        wy: c_int,
+        bx: *mut c_int,
+        by: *mut c_int,
+    );
+    pub fn gtk_text_view_get_iter_at_location(tv: P, iter: *mut TextIter, x: c_int, y: c_int) -> c_int;
+    pub fn gtk_text_view_get_window(tv: P, win: c_int) -> P;
+    pub fn gtk_text_view_scroll_to_iter(
+        tv: P,
+        iter: *mut TextIter,
+        margin: c_double,
+        use_align: c_int,
+        xalign: c_double,
+        yalign: c_double,
+    ) -> c_int;
+    pub fn gtk_text_buffer_insert(buf: P, iter: *mut TextIter, text: *const c_char, len: c_int);
+    pub fn gtk_text_buffer_get_iter_at_offset(buf: P, iter: *mut TextIter, offset: c_int);
+    pub fn gtk_text_buffer_get_has_selection(buf: P) -> c_int;
+    pub fn gtk_text_buffer_create_tag(
+        buf: P,
+        name: *const c_char,
+        first_prop: *const c_char,
+        ...
+    ) -> P;
+    pub fn gtk_text_buffer_apply_tag(buf: P, tag: P, start: *const TextIter, end: *const TextIter);
+    pub fn gtk_text_iter_get_offset(iter: *const TextIter) -> c_int;
+    pub fn gtk_text_iter_get_tags(iter: *const TextIter) -> *mut GSList;
 }

@@ -67,11 +67,19 @@ struct NSRect {
     h: f64,
 }
 
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+struct NSRange {
+    location: usize,
+    length: usize,
+}
+
 // Layout checks (64-bit only; CGFloat == f64).
 const _: () = {
     assert!(std::mem::size_of::<NSPoint>() == 16);
     assert!(std::mem::size_of::<NSSize>() == 16);
     assert!(std::mem::size_of::<NSRect>() == 32);
+    assert!(std::mem::size_of::<NSRange>() == 16);
 };
 
 /// Run-loop mode names. NSDefaultRunLoopMode is `kCFRunLoopDefaultMode` on Apple platforms.
@@ -89,6 +97,12 @@ unsafe extern "C" {
     fn class_getMethodImplementation(cls: Id, sel: Sel) -> *const c_void;
     fn class_addMethod(cls: Id, sel: Sel, imp: *const c_void, types: *const c_char) -> u8;
     fn NSRectFill(r: NSRect);
+    static NSFontAttributeName: Id;
+    static NSForegroundColorAttributeName: Id;
+    static NSBackgroundColorAttributeName: Id;
+    static NSUnderlineStyleAttributeName: Id;
+    static NSStrikethroughStyleAttributeName: Id;
+    static NSLinkAttributeName: Id;
     #[cfg(rungui_gnustep)]
     fn objc_msg_lookup(recv: Id, sel: Sel) -> *const c_void;
     #[cfg(not(rungui_gnustep))]
@@ -248,7 +262,12 @@ impl Entry {
     /// The underlying AppKit control view (inner view for scroll/composite wrappers).
     fn control_view(&self) -> Id {
         match self.kind {
-            Kind::TextArea | Kind::ListBox | Kind::SpinBox | Kind::Table | Kind::Tree => self.aux,
+            Kind::TextArea
+            | Kind::RichText
+            | Kind::ListBox
+            | Kind::SpinBox
+            | Kind::Table
+            | Kind::Tree => self.aux,
             _ => self.obj,
         }
     }
@@ -283,6 +302,8 @@ struct State {
     rows: HashMap<WidgetId, Vec<Vec<String>>>,
     /// Virtual tables: widget -> virtual row count (cells fetched on demand from `core::virtual_table_cell`).
     virtual_rows: HashMap<WidgetId, usize>,
+    /// Canvas display lists keyed by widget id.
+    canvas_cmds: HashMap<WidgetId, Vec<DrawCmd>>,
     trees: HashMap<WidgetId, TreeModel>,
     ents: HashMap<WidgetId, Entry>,
     /// native pointer -> widget
@@ -1189,6 +1210,38 @@ fn define_classes() -> Result<(Id, Id)> {
 
             objc_registerClassPair(sash);
         }
+        let canvas = objc_allocateClassPair(nsview, c"RunguiCanvas".as_ptr(), 0);
+        if !canvas.is_null() {
+            let canvas_methods: &[(&str, *const c_void, &CStr)] = &[
+                ("isFlipped", is_flipped as *const c_void, c"c@:"),
+                ("acceptsFirstResponder", yes_flag as *const c_void, c"c@:"),
+                (
+                    "drawRect:",
+                    canvas_draw as *const c_void,
+                    c"v@:{CGRect={CGPoint=dd}{CGSize=dd}}",
+                ),
+                ("mouseDown:", canvas_left_down as *const c_void, c"v@:@"),
+                ("mouseUp:", canvas_left_up as *const c_void, c"v@:@"),
+                (
+                    "rightMouseDown:",
+                    canvas_right_down as *const c_void,
+                    c"v@:@",
+                ),
+                ("rightMouseUp:", canvas_right_up as *const c_void, c"v@:@"),
+                (
+                    "otherMouseDown:",
+                    canvas_other_down as *const c_void,
+                    c"v@:@",
+                ),
+                ("otherMouseUp:", canvas_other_up as *const c_void, c"v@:@"),
+                ("mouseMoved:", canvas_mouse_move as *const c_void, c"v@:@"),
+                ("mouseDragged:", canvas_mouse_move as *const c_void, c"v@:@"),
+            ];
+            for (sel, imp, ty) in canvas_methods {
+                add(canvas, sel, *imp, ty);
+            }
+            objc_registerClassPair(canvas);
+        }
 
         // the shared target, delegate and data source of every native object
         let target_methods: &[(&str, *const c_void, &CStr)] = &[
@@ -1301,6 +1354,11 @@ fn define_classes() -> Result<(Id, Id)> {
                 "outlineViewSelectionDidChange:",
                 ov_selection as *const c_void,
                 c"v@:@",
+            ),
+            (
+                "textView:clickedOnLink:atIndex:",
+                on_link_clicked as *const c_void,
+                c"c@:@@Q",
             ),
         ];
         for (sel, imp, ty) in target_methods {
@@ -1737,6 +1795,8 @@ impl Backend for Cocoa {
             Kind::Button => make_button(&mk, &mut e)?,
             Kind::CheckBox | Kind::RadioButton => make_check(&mk, &mut e)?,
             Kind::TextArea => make_text_area(&mk, &mut e)?,
+            Kind::RichText => make_rich_text(&mk, &mut e)?,
+            Kind::Canvas => make_canvas(&mut e)?,
             Kind::ComboBox => make_combo(&mk, &mut e)?,
             Kind::ListBox => make_list(&mk, &mut e)?,
             Kind::Table | Kind::Tree => make_table_or_tree(&mk, &mut e)?,
@@ -1791,6 +1851,7 @@ impl Backend for Cocoa {
             s.items.remove(&id);
             s.rows.remove(&id);
             s.virtual_rows.remove(&id);
+            s.canvas_cmds.remove(&id);
             s.range.remove(&id);
             s.imgsz.remove(&id);
             s.readonly.remove(&id);
@@ -1926,6 +1987,11 @@ impl Backend for Cocoa {
             Prop::Orientation(o) => prop_orientation(id, &e, *o),
             Prop::Monospace(m) => set_monospace(&e, *m),
             Prop::Wrap(w) => prop_wrap(&e, *w),
+            Prop::Canvas(cmds) => prop_canvas(id, &e, cmds),
+            Prop::RichSpans(spans) => prop_rich_spans(&e, spans),
+            Prop::RichAppend(spans) => prop_rich_append(&e, spans),
+            Prop::ScrollToTop => prop_scroll_rich(&e, false),
+            Prop::ScrollToEnd => prop_scroll_rich(&e, true),
             Prop::Position { x, y } => prop_position(id, &e, *x, *y),
             Prop::MinSize(sz) => prop_min_size(id, &e, *sz),
             Prop::Focus => prop_focus(&e),
@@ -1956,6 +2022,8 @@ impl Backend for Cocoa {
             Kind::TextInput | Kind::PasswordInput => Size::new(160, cell_size(e.obj).h.max(22)),
             Kind::SpinBox => Size::new(90, cell_size(e.aux).h.max(22)),
             Kind::TextArea => Size::new(200, 100),
+            Kind::RichText => Size::new(260, 140),
+            Kind::Canvas => Size::new(200, 150),
             Kind::ListBox => Size::new(160, 100),
             Kind::Table => Size::new(300, 150),
             Kind::Tree => Size::new(200, 200),
@@ -2242,6 +2310,7 @@ fn kind_has_delegate(k: Kind) -> bool {
         Kind::TextInput
             | Kind::PasswordInput
             | Kind::TextArea
+            | Kind::RichText
             | Kind::ListBox
             | Kind::Tabs
             | Kind::SpinBox
@@ -3272,9 +3341,569 @@ fn prop_orientation(id: WidgetId, e: &Entry, o: Orientation) {
 
 /// `Prop::Wrap`.
 fn prop_wrap(e: &Entry, w: bool) {
-    if e.kind == Kind::TextArea {
+    if matches!(e.kind, Kind::TextArea | Kind::RichText) {
         set_wrap(e, w);
     }
+}
+
+// ------------------------------------------------------------------ Canvas (RunguiCanvas)
+
+fn make_canvas(e: &mut Entry) -> Result<()> {
+    e.obj = view_new("RunguiCanvas", rect(0.0, 0.0, 200.0, 150.0));
+    Ok(())
+}
+
+fn prop_canvas(id: WidgetId, e: &Entry, cmds: &[DrawCmd]) {
+    if e.kind != Kind::Canvas {
+        return;
+    }
+    st(|s| s.canvas_cmds.insert(id, cmds.to_vec()));
+    vm!(e.obj, "setNeedsDisplay:", u8: 1);
+}
+
+fn ns_color(c: Color) -> Id {
+    idm!(
+        cls("NSColor"),
+        "colorWithCalibratedRed:green:blue:alpha:",
+        f64: f64::from(c.r) / 255.0,
+        f64: f64::from(c.g) / 255.0,
+        f64: f64::from(c.b) / 255.0,
+        f64: f64::from(c.a) / 255.0
+    )
+}
+
+fn canvas_event_xy(view: Id, ev: Id) -> (i32, i32) {
+    let win_pt = send!(NSPoint, ev, "locationInWindow");
+    let local = send!(NSPoint, view, "convertPoint:fromView:", NSPoint: win_pt, Id: NIL);
+    (local.x.round() as i32, local.y.round() as i32)
+}
+
+fn emit_canvas_mouse(this: Id, ev: Id, down: bool, button: MouseButton) {
+    guarded(|| {
+        if ev.is_null() {
+            return;
+        }
+        let Some((id, _)) = lookup(this) else { return };
+        let (x, y) = canvas_event_xy(this, ev);
+        let e = if down {
+            Event::MouseDown { x, y, button }
+        } else {
+            Event::MouseUp { x, y, button }
+        };
+        core::event(id, e);
+    });
+}
+
+extern "C" fn canvas_left_down(this: Id, _c: Sel, ev: Id) {
+    emit_canvas_mouse(this, ev, true, MouseButton::Left);
+}
+extern "C" fn canvas_left_up(this: Id, _c: Sel, ev: Id) {
+    emit_canvas_mouse(this, ev, false, MouseButton::Left);
+}
+extern "C" fn canvas_right_down(this: Id, _c: Sel, ev: Id) {
+    emit_canvas_mouse(this, ev, true, MouseButton::Right);
+}
+extern "C" fn canvas_right_up(this: Id, _c: Sel, ev: Id) {
+    emit_canvas_mouse(this, ev, false, MouseButton::Right);
+}
+extern "C" fn canvas_other_down(this: Id, _c: Sel, ev: Id) {
+    emit_canvas_mouse(this, ev, true, MouseButton::Middle);
+}
+extern "C" fn canvas_other_up(this: Id, _c: Sel, ev: Id) {
+    emit_canvas_mouse(this, ev, false, MouseButton::Middle);
+}
+extern "C" fn canvas_mouse_move(this: Id, _c: Sel, ev: Id) {
+    guarded(|| {
+        if ev.is_null() {
+            return;
+        }
+        let Some((id, _)) = lookup(this) else { return };
+        let (x, y) = canvas_event_xy(this, ev);
+        core::event(id, Event::MouseMove { x, y });
+    });
+}
+
+fn rounded_bezier(x: f64, y: f64, w: f64, h: f64, r: f64) -> Id {
+    let r = r.min(w * 0.5).min(h * 0.5).max(0.0);
+    let bp = idm!(cls("NSBezierPath"), "bezierPath");
+    if r <= 0.01 {
+        vm!(bp, "appendBezierPathWithRect:", NSRect: rect(x, y, w, h));
+        return bp;
+    }
+    // Flipped view: y grows downward, angles in degrees (0 = right, 90 = down, 180 = left, 270 = up).
+    vm!(bp, "moveToPoint:", NSPoint: NSPoint { x: x + r, y });
+    vm!(
+        bp,
+        "appendBezierPathWithArcWithCenter:radius:startAngle:endAngle:clockwise:",
+        NSPoint: NSPoint { x: x + w - r, y: y + r },
+        f64: r,
+        f64: 270.0,
+        f64: 0.0,
+        u8: 0
+    );
+    vm!(
+        bp,
+        "appendBezierPathWithArcWithCenter:radius:startAngle:endAngle:clockwise:",
+        NSPoint: NSPoint { x: x + w - r, y: y + h - r },
+        f64: r,
+        f64: 0.0,
+        f64: 90.0,
+        u8: 0
+    );
+    vm!(
+        bp,
+        "appendBezierPathWithArcWithCenter:radius:startAngle:endAngle:clockwise:",
+        NSPoint: NSPoint { x: x + r, y: y + h - r },
+        f64: r,
+        f64: 90.0,
+        f64: 180.0,
+        u8: 0
+    );
+    vm!(
+        bp,
+        "appendBezierPathWithArcWithCenter:radius:startAngle:endAngle:clockwise:",
+        NSPoint: NSPoint { x: x + r, y: y + r },
+        f64: r,
+        f64: 180.0,
+        f64: 270.0,
+        u8: 0
+    );
+    vm!(bp, "closePath");
+    bp
+}
+
+fn make_ns_image(img: &ImageData) -> Id {
+    if !img.is_valid() {
+        return NIL;
+    }
+    let rep = idm!(
+        idm!(cls("NSBitmapImageRep"), "alloc"),
+        "initWithBitmapDataPlanes:pixelsWide:pixelsHigh:bitsPerSample:samplesPerPixel:hasAlpha:isPlanar:colorSpaceName:bytesPerRow:bitsPerPixel:",
+        *mut *mut u8: null_mut(),
+        isize: img.w as isize,
+        isize: img.h as isize,
+        isize: 8,
+        isize: 4,
+        u8: 1,
+        u8: 0,
+        Id: ns("NSCalibratedRGBColorSpace"),
+        isize: img.w as isize * 4,
+        isize: 32
+    );
+    if rep.is_null() {
+        return NIL;
+    }
+    let data = send!(*mut u8, rep, "bitmapData");
+    if data.is_null() {
+        release(rep);
+        return NIL;
+    }
+    let row_bytes = (img.w as usize) * 4;
+    let stride = send!(isize, rep, "bytesPerRow").max(row_bytes as isize) as usize;
+    unsafe {
+        for y in 0..(img.h as usize) {
+            std::ptr::copy_nonoverlapping(
+                img.rgba.as_ptr().add(y * row_bytes),
+                data.add(y * stride),
+                row_bytes,
+            );
+        }
+    }
+    let image = idm!(
+        idm!(cls("NSImage"), "alloc"),
+        "initWithSize:",
+        NSSize: NSSize { w: img.w as f64, h: img.h as f64 }
+    );
+    vm!(image, "addRepresentation:", Id: rep);
+    release(rep);
+    image
+}
+
+extern "C" fn canvas_draw(this: Id, _c: Sel, _dirty: NSRect) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let Some((id, _)) = lookup(this) else { return };
+        let cmds = st(|s| s.canvas_cmds.get(&id).cloned()).unwrap_or_default();
+        let bounds = rect_of!(this, "bounds");
+        let mut clips = 0u32;
+        for cmd in &cmds {
+            match cmd {
+                DrawCmd::Clear(c) => {
+                    vm!(ns_color(*c), "set");
+                    unsafe { NSRectFill(bounds) };
+                }
+                DrawCmd::FillRect { x, y, w, h, color } => {
+                    vm!(ns_color(*color), "set");
+                    unsafe { NSRectFill(rect(f64::from(*x), f64::from(*y), f64::from(*w), f64::from(*h))) };
+                }
+                DrawCmd::StrokeRect {
+                    x,
+                    y,
+                    w,
+                    h,
+                    color,
+                    width,
+                } => {
+                    vm!(ns_color(*color), "set");
+                    let bp = idm!(
+                        cls("NSBezierPath"),
+                        "bezierPathWithRect:",
+                        NSRect: rect(f64::from(*x), f64::from(*y), f64::from(*w), f64::from(*h))
+                    );
+                    vm!(bp, "setLineWidth:", f64: f64::from(*width));
+                    vm!(bp, "stroke");
+                }
+                DrawCmd::FillRoundedRect {
+                    x,
+                    y,
+                    w,
+                    h,
+                    radius,
+                    color,
+                } => {
+                    vm!(ns_color(*color), "set");
+                    let bp = rounded_bezier(
+                        f64::from(*x),
+                        f64::from(*y),
+                        f64::from(*w),
+                        f64::from(*h),
+                        f64::from(*radius),
+                    );
+                    vm!(bp, "fill");
+                }
+                DrawCmd::StrokeRoundedRect {
+                    x,
+                    y,
+                    w,
+                    h,
+                    radius,
+                    color,
+                    width,
+                } => {
+                    vm!(ns_color(*color), "set");
+                    let bp = rounded_bezier(
+                        f64::from(*x),
+                        f64::from(*y),
+                        f64::from(*w),
+                        f64::from(*h),
+                        f64::from(*radius),
+                    );
+                    vm!(bp, "setLineWidth:", f64: f64::from(*width));
+                    vm!(bp, "stroke");
+                }
+                DrawCmd::Line {
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                    color,
+                    width,
+                } => {
+                    vm!(ns_color(*color), "set");
+                    let bp = idm!(cls("NSBezierPath"), "bezierPath");
+                    vm!(bp, "setLineWidth:", f64: f64::from(*width));
+                    vm!(bp, "moveToPoint:", NSPoint: NSPoint { x: f64::from(*x1), y: f64::from(*y1) });
+                    vm!(bp, "lineToPoint:", NSPoint: NSPoint { x: f64::from(*x2), y: f64::from(*y2) });
+                    vm!(bp, "stroke");
+                }
+                DrawCmd::Polyline {
+                    points,
+                    color,
+                    width,
+                } => {
+                    if let Some((first, rest)) = points.split_first() {
+                        vm!(ns_color(*color), "set");
+                        let bp = idm!(cls("NSBezierPath"), "bezierPath");
+                        vm!(bp, "setLineWidth:", f64: f64::from(*width));
+                        vm!(bp, "moveToPoint:", NSPoint: NSPoint { x: f64::from(first.0), y: f64::from(first.1) });
+                        for &(px, py) in rest {
+                            vm!(bp, "lineToPoint:", NSPoint: NSPoint { x: f64::from(px), y: f64::from(py) });
+                        }
+                        vm!(bp, "stroke");
+                    }
+                }
+                DrawCmd::FillPolygon { points, color } => {
+                    if let Some((first, rest)) = points.split_first() {
+                        vm!(ns_color(*color), "set");
+                        let bp = idm!(cls("NSBezierPath"), "bezierPath");
+                        vm!(bp, "moveToPoint:", NSPoint: NSPoint { x: f64::from(first.0), y: f64::from(first.1) });
+                        for &(px, py) in rest {
+                            vm!(bp, "lineToPoint:", NSPoint: NSPoint { x: f64::from(px), y: f64::from(py) });
+                        }
+                        vm!(bp, "closePath");
+                        vm!(bp, "fill");
+                    }
+                }
+                DrawCmd::FillEllipse { x, y, w, h, color } => {
+                    vm!(ns_color(*color), "set");
+                    let bp = idm!(
+                        cls("NSBezierPath"),
+                        "bezierPathWithOvalInRect:",
+                        NSRect: rect(f64::from(*x), f64::from(*y), f64::from(*w), f64::from(*h))
+                    );
+                    vm!(bp, "fill");
+                }
+                DrawCmd::StrokeEllipse {
+                    x,
+                    y,
+                    w,
+                    h,
+                    color,
+                    width,
+                } => {
+                    vm!(ns_color(*color), "set");
+                    let bp = idm!(
+                        cls("NSBezierPath"),
+                        "bezierPathWithOvalInRect:",
+                        NSRect: rect(f64::from(*x), f64::from(*y), f64::from(*w), f64::from(*h))
+                    );
+                    vm!(bp, "setLineWidth:", f64: f64::from(*width));
+                    vm!(bp, "stroke");
+                }
+                DrawCmd::Text {
+                    x,
+                    y,
+                    text,
+                    color,
+                    size,
+                    monospace,
+                } => {
+                    let font = if *monospace {
+                        idm!(cls("NSFont"), "userFixedPitchFontOfSize:", f64: f64::from(*size))
+                    } else {
+                        idm!(cls("NSFont"), "systemFontOfSize:", f64: f64::from(*size))
+                    };
+                    let dict = idm!(cls("NSMutableDictionary"), "dictionaryWithCapacity:", usize: 2);
+                    if !font.is_null() {
+                        let k = unsafe { NSFontAttributeName };
+                        if !k.is_null() {
+                            vm!(dict, "setObject:forKey:", Id: font, Id: k);
+                        }
+                    }
+                    let fk = unsafe { NSForegroundColorAttributeName };
+                    if !fk.is_null() {
+                        vm!(dict, "setObject:forKey:", Id: ns_color(*color), Id: fk);
+                    }
+                    vm!(
+                        ns(text),
+                        "drawAtPoint:withAttributes:",
+                        NSPoint: NSPoint { x: f64::from(*x), y: f64::from(*y) },
+                        Id: dict
+                    );
+                }
+                DrawCmd::Image {
+                    x,
+                    y,
+                    w,
+                    h,
+                    image,
+                } => {
+                    let nsimg = make_ns_image(image);
+                    if !nsimg.is_null() {
+                        vm!(
+                            nsimg,
+                            "drawInRect:fromRect:operation:fraction:",
+                            NSRect: rect(f64::from(*x), f64::from(*y), f64::from(*w), f64::from(*h)),
+                            NSRect: NSRect::default(),
+                            usize: 2, // NSCompositeSourceOver
+                            f64: 1.0
+                        );
+                        release(nsimg);
+                    }
+                }
+                DrawCmd::PushClip { x, y, w, h } => {
+                    vm!(cls("NSGraphicsContext"), "saveGraphicsState");
+                    let bp = idm!(
+                        cls("NSBezierPath"),
+                        "bezierPathWithRect:",
+                        NSRect: rect(f64::from(*x), f64::from(*y), f64::from(*w), f64::from(*h))
+                    );
+                    vm!(bp, "addClip");
+                    clips += 1;
+                }
+                DrawCmd::PopClip => {
+                    if clips > 0 {
+                        vm!(cls("NSGraphicsContext"), "restoreGraphicsState");
+                        clips -= 1;
+                    }
+                }
+            }
+        }
+        while clips > 0 {
+            vm!(cls("NSGraphicsContext"), "restoreGraphicsState");
+            clips -= 1;
+        }
+    }));
+}
+
+// ------------------------------------------------------------------ RichText (NSTextView + NSTextStorage)
+
+fn make_rich_text(c: &Make, e: &mut Entry) -> Result<()> {
+    make_text_area(c, e)?;
+    vm!(e.aux, "setRichText:", u8: 1);
+    vm!(e.aux, "setEditable:", u8: 0);
+    vm!(e.aux, "setSelectable:", u8: 1);
+    Ok(())
+}
+
+fn span_font(st: &TextStyle) -> Id {
+    let base = 13.0 * f64::from(st.scale);
+    let mut f = if st.monospace {
+        idm!(cls("NSFont"), "userFixedPitchFontOfSize:", f64: base)
+    } else if st.bold {
+        idm!(cls("NSFont"), "boldSystemFontOfSize:", f64: base)
+    } else {
+        idm!(cls("NSFont"), "systemFontOfSize:", f64: base)
+    };
+    let fm = idm!(cls("NSFontManager"), "sharedFontManager");
+    if !f.is_null() && !fm.is_null() {
+        if st.bold && st.monospace {
+            let b = idm!(fm, "convertFont:toHaveTrait:", Id: f, usize: 2); // NSBoldFontMask
+            if !b.is_null() {
+                f = b;
+            }
+        }
+        if st.italic {
+            let it = idm!(fm, "convertFont:toHaveTrait:", Id: f, usize: 1); // NSItalicFontMask
+            if !it.is_null() {
+                f = it;
+            }
+        }
+    }
+    f
+}
+
+fn append_spans_to_storage(ts: Id, spans: &[TextSpan]) {
+    let one = idm!(cls("NSNumber"), "numberWithInteger:", isize: 1);
+    for span in spans {
+        if span.text.is_empty() {
+            continue;
+        }
+        let st = &span.style;
+        let dict = idm!(cls("NSMutableDictionary"), "dictionaryWithCapacity:", usize: 6);
+        let f = span_font(st);
+        let fk = unsafe { NSFontAttributeName };
+        if !f.is_null() && !fk.is_null() {
+            vm!(dict, "setObject:forKey:", Id: f, Id: fk);
+        }
+        let fg = st
+            .fg
+            .or_else(|| st.link.is_some().then_some(Color::rgb(24, 100, 190)));
+        if let Some(c) = fg {
+            let k = unsafe { NSForegroundColorAttributeName };
+            if !k.is_null() {
+                vm!(dict, "setObject:forKey:", Id: ns_color(c), Id: k);
+            }
+        }
+        if let Some(c) = st.bg {
+            let k = unsafe { NSBackgroundColorAttributeName };
+            if !k.is_null() {
+                vm!(dict, "setObject:forKey:", Id: ns_color(c), Id: k);
+            }
+        }
+        if st.underline || st.link.is_some() {
+            let k = unsafe { NSUnderlineStyleAttributeName };
+            if !k.is_null() && !one.is_null() {
+                vm!(dict, "setObject:forKey:", Id: one, Id: k);
+            }
+        }
+        if st.strikethrough {
+            let k = unsafe { NSStrikethroughStyleAttributeName };
+            if !k.is_null() && !one.is_null() {
+                vm!(dict, "setObject:forKey:", Id: one, Id: k);
+            }
+        }
+        if let Some(url) = &st.link {
+            let k = unsafe { NSLinkAttributeName };
+            if !k.is_null() {
+                vm!(dict, "setObject:forKey:", Id: ns(url), Id: k);
+            }
+        }
+        let astr = idm!(
+            idm!(cls("NSAttributedString"), "alloc"),
+            "initWithString:attributes:",
+            Id: ns(&span.text),
+            Id: dict
+        );
+        if !astr.is_null() {
+            vm!(ts, "appendAttributedString:", Id: astr);
+            release(astr);
+        }
+    }
+}
+
+fn prop_rich_spans(e: &Entry, spans: &[TextSpan]) {
+    if e.kind != Kind::RichText {
+        return;
+    }
+    let ts = idm!(e.aux, "textStorage");
+    if ts.is_null() {
+        return;
+    }
+    vm!(ts, "beginEditing");
+    let len = send!(usize, ts, "length");
+    if len > 0 {
+        vm!(
+            ts,
+            "deleteCharactersInRange:",
+            NSRange: NSRange { location: 0, length: len }
+        );
+    }
+    append_spans_to_storage(ts, spans);
+    vm!(ts, "endEditing");
+}
+
+fn prop_rich_append(e: &Entry, spans: &[TextSpan]) {
+    if e.kind != Kind::RichText {
+        return;
+    }
+    let ts = idm!(e.aux, "textStorage");
+    if ts.is_null() {
+        return;
+    }
+    vm!(ts, "beginEditing");
+    append_spans_to_storage(ts, spans);
+    vm!(ts, "endEditing");
+}
+
+fn prop_scroll_rich(e: &Entry, to_end: bool) {
+    if e.kind != Kind::RichText {
+        return;
+    }
+    if to_end {
+        let ts = idm!(e.aux, "textStorage");
+        let len = if ts.is_null() {
+            0
+        } else {
+            send!(usize, ts, "length")
+        };
+        vm!(
+            e.aux,
+            "scrollRangeToVisible:",
+            NSRange: NSRange { location: len, length: 0 }
+        );
+    } else {
+        vm!(e.aux, "scrollPoint:", NSPoint: NSPoint::default());
+    }
+}
+
+extern "C" fn on_link_clicked(_t: Id, _c: Sel, tv: Id, link: Id, _idx: usize) -> u8 {
+    let mut handled = 0;
+    guarded(|| {
+        let Some((id, e)) = lookup(tv) else { return };
+        if e.kind != Kind::RichText || link.is_null() {
+            return;
+        }
+        let s = if responds(link, "absoluteString") {
+            from_ns(idm!(link, "absoluteString"))
+        } else {
+            from_ns(link)
+        };
+        if !s.is_empty() {
+            core::event(id, Event::LinkClicked(s));
+            handled = 1;
+        }
+    });
+    handled
 }
 
 /// `Prop::Position`.

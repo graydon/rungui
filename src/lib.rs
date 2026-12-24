@@ -88,9 +88,9 @@ pub use backend::{Event, Kind, Prop, SashKey};
 #[cfg(any(feature = "mock", test))]
 pub use types::{Accel, FileMode, FileSpec, MessageSpec, TreeRow};
 pub use types::{
-    Align, Answer, Buttons, Column, ColumnAlign, Date, Error, ImageData, MAX_IMAGE_EDGE,
-    MessageKind, NativeHandle, Orientation, Rect, Result, Size, TreeNodeId, VirtualTreeItem,
-    WidgetId,
+    Align, Answer, Buttons, Color, Column, ColumnAlign, Date, DrawCmd, Error, ImageData,
+    MAX_IMAGE_EDGE, MessageKind, MouseButton, NativeHandle, Orientation, Painter, Rect, Result,
+    RichDoc, Size, TextSpan, TextStyle, TreeNodeId, VirtualTreeItem, WidgetId,
 };
 pub use widgets::*;
 

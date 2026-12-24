@@ -158,6 +158,12 @@ pub enum Kind {
     /// Inline month calendar showing one selected date (GtkCalendar / month calendar control /
     /// NSDatePicker in calendar style).
     Calendar,
+    /// Portable 2D custom drawing area (GtkDrawingArea+Cairo / double-buffered GDI HWND /
+    /// flipped NSView+NSBezierPath).
+    Canvas,
+    /// Styled rich-text viewer with clickable hyperlinks (GtkTextView+tags / RichEdit /
+    /// NSTextView+NSAttributedString).
+    RichText,
     /// Drag handle between the two panes of a [`crate::Splitter`] (see "Splitters" in the module
     /// docs). Created by the core, never by the app. Optional: `create` may return `Unsupported`.
     Sash,
@@ -316,6 +322,16 @@ pub enum Prop<'a> {
     /// ListBox/Table in multi-select mode: select exactly these rows (ascending, unique, all in
     /// range); an empty slice clears the selection. Never emits events.
     Selection(&'a [usize]),
+    /// Canvas: replace the retained 2D display list and schedule a repaint.
+    Canvas(&'a [DrawCmd]),
+    /// RichText: replace the entire formatted document with these styled spans.
+    RichSpans(&'a [TextSpan]),
+    /// RichText: append styled spans to the end of the document without rebuilding prior content.
+    RichAppend(&'a [TextSpan]),
+    /// RichText: scroll to the top of the document.
+    ScrollToTop,
+    /// RichText: scroll to the end of the document.
+    ScrollToEnd,
 }
 
 impl Prop<'_> {
@@ -363,7 +379,11 @@ impl Prop<'_> {
             | Prop::SortIndicator(_) => kind == Table,
             Prop::TreeRows(_) | Prop::TreeSelected(_) => kind == Tree,
             Prop::Orientation(_) => kind == Sash,
-            Prop::Wrap(_) => kind == TextArea,
+            Prop::Wrap(_) => matches!(kind, TextArea | RichText),
+            Prop::Canvas(_) => kind == Canvas,
+            Prop::RichSpans(_) | Prop::RichAppend(_) | Prop::ScrollToTop | Prop::ScrollToEnd => {
+                kind == RichText
+            }
             // a popup menu is only ever shown by `popup_menu`, never by being made visible
             Prop::Visible(_) => kind != PopupMenu,
             _ => true,
@@ -465,6 +485,33 @@ pub enum Event {
     /// focus, unless it used the key itself, e.g. to close a drop-down). Emit it for every
     /// press, the core ignores the ones nobody wants, and do not swallow the key.
     Cancel,
+    /// Canvas: mouse button pressed at widget-local logical coordinates `(x, y)`.
+    MouseDown {
+        /// Local x in logical pixels.
+        x: i32,
+        /// Local y in logical pixels.
+        y: i32,
+        /// Which button was pressed.
+        button: MouseButton,
+    },
+    /// Canvas: mouse button released at widget-local logical coordinates `(x, y)`.
+    MouseUp {
+        /// Local x in logical pixels.
+        x: i32,
+        /// Local y in logical pixels.
+        y: i32,
+        /// Which button was released.
+        button: MouseButton,
+    },
+    /// Canvas: pointer moved to widget-local logical coordinates `(x, y)`.
+    MouseMove {
+        /// Local x in logical pixels.
+        x: i32,
+        /// Local y in logical pixels.
+        y: i32,
+    },
+    /// RichText: the user clicked a hyperlink span carrying this target string.
+    LinkClicked(String),
 }
 
 /// The platform backend. All functions are associated (no `self`): the backend keeps its state in

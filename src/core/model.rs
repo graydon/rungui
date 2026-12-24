@@ -390,6 +390,36 @@ pub enum NodeData {
     Split(Box<SplitData>),
     /// `Calendar`: the selected date.
     Date(Date),
+    /// `Canvas`: retained 2D display list and optional size-aware paint callback.
+    Canvas(Box<CanvasData>),
+    /// `RichText`: styled spans and word-wrap state.
+    RichText(Box<RichTextData>),
+}
+
+/// Callback invoked when a [`crate::Canvas`] needs painting at `(width, height)`.
+pub type PaintCallback = Box<dyn FnMut(&mut Painter, i32, i32)>;
+
+#[derive(Default)]
+pub struct CanvasData {
+    pub cmds: Vec<DrawCmd>,
+    pub paint: Option<PaintCallback>,
+    /// Laid-out size last painted by `paint`; a resize triggers a repaint automatically.
+    pub painted_size: Size,
+    pub dirty: bool,
+}
+
+pub struct RichTextData {
+    pub spans: Vec<TextSpan>,
+    pub wrap: bool,
+}
+
+impl Default for RichTextData {
+    fn default() -> Self {
+        RichTextData {
+            spans: vec![],
+            wrap: true,
+        }
+    }
 }
 
 pub struct WindowData {
@@ -508,6 +538,8 @@ impl NodeData {
             Kind::Tree => NodeData::Tree(Box::default()),
             Kind::Splitter => NodeData::Split(Box::default()),
             Kind::Calendar => NodeData::Date(super::today()),
+            Kind::Canvas => NodeData::Canvas(Box::default()),
+            Kind::RichText => NodeData::RichText(Box::default()),
             _ => NodeData::Plain,
         }
     }
@@ -525,6 +557,8 @@ impl Node {
         tree, tree_mut, Tree, TreeData;
         split, split_mut, Split, SplitData;
         date, date_mut, Date, Date;
+        canvas, canvas_mut, Canvas, CanvasData;
+        rich_text, rich_text_mut, RichText, RichTextData;
     }
     /// The selected index of a list, tab strip or table.
     pub fn selection(&self) -> Option<usize> {

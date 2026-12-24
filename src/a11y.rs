@@ -77,6 +77,10 @@ pub enum A11yRole {
     Splitter,
     /// A month calendar.
     Calendar,
+    /// A custom 2D drawing surface.
+    Canvas,
+    /// A rich formatted document view.
+    Document,
 }
 
 /// Per-widget accessibility overrides (`None` = derive from the widget).
@@ -118,6 +122,8 @@ pub(crate) fn default_role(k: Kind) -> A11yRole {
         Kind::Tree => R::Tree,
         Kind::Sash => R::Splitter,
         Kind::Calendar => R::Calendar,
+        Kind::Canvas => R::Canvas,
+        Kind::RichText => R::Document,
         _ => R::Pane,
     }
 }
@@ -183,6 +189,8 @@ fn named_by_label(k: Kind) -> bool {
             | Kind::Table
             | Kind::Tree
             | Kind::Calendar
+            | Kind::Canvas
+            | Kind::RichText
     )
 }
 

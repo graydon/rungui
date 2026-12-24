@@ -82,6 +82,12 @@ pub struct MockWidget {
     pub date: Option<Date>,
     /// The selected rows as last pushed (`Selected` or `Selection`) or set by the simulated user.
     pub selection: Vec<usize>,
+    /// Canvas: the last display list pushed by the core.
+    pub canvas_cmds: Vec<DrawCmd>,
+    /// Canvas: how many `Prop::Canvas` pushes were received.
+    pub canvas_pushes: u32,
+    /// RichText: the styled spans currently held.
+    pub rich_spans: Vec<TextSpan>,
 }
 
 /// One `Backend::run_modal` call.
@@ -292,6 +298,12 @@ impl Backend for Mock {
                 Prop::Wrap(b) => w.wrap = *b,
                 Prop::Position { x, y } => w.position = Some((*x, *y)),
                 Prop::MinSize(m) => w.min_size = *m,
+                Prop::Canvas(cmds) => {
+                    w.canvas_cmds = cmds.to_vec();
+                    w.canvas_pushes += 1;
+                }
+                Prop::RichSpans(spans) => w.rich_spans = spans.to_vec(),
+                Prop::RichAppend(spans) => w.rich_spans.extend(spans.iter().cloned()),
                 _ => {}
             }
         });
@@ -332,6 +344,8 @@ impl Backend for Mock {
                 Some(Kind::ProgressBar) => Size::new(150, 16),
                 Some(Kind::SpinBox) => Size::new(80, 24),
                 Some(Kind::Calendar) => Size::new(220, 180),
+                Some(Kind::Canvas) => Size::new(200, 150),
+                Some(Kind::RichText) => Size::new(260, 140),
                 Some(Kind::Image) => w
                     .image
                     .as_ref()
@@ -683,6 +697,22 @@ pub fn user_move_window(id: WidgetId, x: i32, y: i32) {
         }
     });
     core::event(id, Event::Moved { x, y });
+}
+/// Simulate the user pressing a mouse button on a [`crate::Canvas`].
+pub fn user_canvas_mouse_down(id: WidgetId, x: i32, y: i32, button: MouseButton) {
+    core::event(id, Event::MouseDown { x, y, button })
+}
+/// Simulate the user releasing a mouse button on a [`crate::Canvas`].
+pub fn user_canvas_mouse_up(id: WidgetId, x: i32, y: i32, button: MouseButton) {
+    core::event(id, Event::MouseUp { x, y, button })
+}
+/// Simulate the user moving the pointer over a [`crate::Canvas`].
+pub fn user_canvas_mouse_move(id: WidgetId, x: i32, y: i32) {
+    core::event(id, Event::MouseMove { x, y })
+}
+/// Simulate the user clicking a link inside a [`crate::RichText`].
+pub fn user_link_click(id: WidgetId, url: &str) {
+    core::event(id, Event::LinkClicked(url.to_string()))
 }
 /// Make the next `create` fail with a backend error.
 pub fn fail_next_create() {

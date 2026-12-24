@@ -64,6 +64,10 @@ handle! {
     PopupMenu,
     /// Inline month calendar with one selected date (see [`Calendar`] methods).
     Calendar,
+    /// Portable 2D custom drawing surface (see [`Canvas`] methods and [`Painter`]).
+    Canvas,
+    /// Styled rich-text document viewer with clickable links (see [`RichText`] and [`RichDoc`]).
+    RichText,
     /// Two panes with a draggable sash between them (see [`Splitter`] methods; virtual: the
     /// panes and the sash are native, the splitter itself is not).
     Splitter,
@@ -109,6 +113,7 @@ fn px(v: i32) -> i32 {
 
 mod buttons;
 mod calendar;
+mod canvas;
 mod common;
 mod containers;
 mod dialogs;
@@ -116,6 +121,7 @@ mod display;
 mod items;
 mod menus;
 mod numeric;
+mod rich_text;
 mod splitter;
 mod table;
 mod text_input;

@@ -3,7 +3,7 @@
 use super::{REG, flush_models, guarded, lock_unpoison, wake_answered, with};
 use crate::backend::{Backend, Native as B};
 use crate::layout;
-use crate::types::WidgetId;
+use crate::types::{Size, WidgetId};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 
@@ -94,7 +94,7 @@ pub fn flush() {
             None => return,
         };
         if lay.is_empty() && a11y.is_empty() {
-            return;
+            break;
         }
         for w in lay {
             layout_window(w);
@@ -105,6 +105,54 @@ pub fn flush() {
             }
         }
     }
+    flush_canvases();
+}
+
+/// Run pending `Canvas::on_paint` callbacks (after layout so bounds are current) and push their
+/// display lists to the backend. Runs outside any native paint frame and without holding registry
+/// borrows.
+pub fn flush_canvases() {
+    let pending: Vec<(WidgetId, Size)> = with(|r| {
+        r.nodes
+            .iter()
+            .filter_map(|(&id, n)| {
+                let c = n.canvas()?;
+                c.paint.as_ref()?;
+                let sz = Size::new(n.bounds.w, n.bounds.h);
+                let size_changed = sz.w > 0 && sz.h > 0 && sz != c.painted_size;
+                (c.dirty || size_changed).then_some((id, sz))
+            })
+            .collect()
+    })
+    .unwrap_or_default();
+    for (id, sz) in pending {
+        let cb = with(|r| {
+            let c = r.nodes.get_mut(&id)?.canvas_mut()?;
+            c.dirty = false;
+            c.painted_size = sz;
+            c.paint.take()
+        })
+        .flatten();
+        let Some(mut cb) = cb else { continue };
+        let mut p = crate::types::Painter::new();
+        guarded(|| cb(&mut p, sz.w, sz.h));
+        let cmds = p.finish();
+        let alive = with(|r| {
+            if let Some(c) = r.nodes.get_mut(&id).and_then(|n| n.canvas_mut()) {
+                if c.paint.is_none() {
+                    c.paint = Some(cb);
+                }
+                c.cmds = cmds.clone();
+                true
+            } else {
+                false
+            }
+        })
+        .unwrap_or(false);
+        if alive {
+            B::set(id, &crate::backend::Prop::Canvas(&cmds));
+        }
+    }
 }
 
 /// Compute and apply layout for one window now.
@@ -113,4 +161,5 @@ pub fn layout_window(w: WidgetId) {
     for (id, prop) in jobs {
         B::set(id, &prop);
     }
+    flush_canvases();
 }

@@ -428,3 +428,711 @@ pub enum Orientation {
     /// Panes stacked (top / bottom), separated by a horizontal sash.
     Vertical,
 }
+
+/// Straight (non-premultiplied) sRGB color with alpha (`0..=255` per channel).
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug, Default)]
+pub struct Color {
+    /// Red channel (`0..=255`).
+    pub r: u8,
+    /// Green channel (`0..=255`).
+    pub g: u8,
+    /// Blue channel (`0..=255`).
+    pub b: u8,
+    /// Alpha channel (`0` = transparent, `255` = opaque).
+    pub a: u8,
+}
+
+impl Color {
+    /// Fully transparent black.
+    pub const TRANSPARENT: Color = Color::rgba(0, 0, 0, 0);
+    /// Opaque black.
+    pub const BLACK: Color = Color::rgb(0, 0, 0);
+    /// Opaque white.
+    pub const WHITE: Color = Color::rgb(255, 255, 255);
+    /// Medium gray.
+    pub const GRAY: Color = Color::rgb(128, 128, 128);
+    /// Light gray.
+    pub const LIGHT_GRAY: Color = Color::rgb(220, 220, 220);
+    /// Dark gray.
+    pub const DARK_GRAY: Color = Color::rgb(64, 64, 64);
+    /// Red.
+    pub const RED: Color = Color::rgb(220, 50, 47);
+    /// Green.
+    pub const GREEN: Color = Color::rgb(46, 160, 67);
+    /// Blue.
+    pub const BLUE: Color = Color::rgb(38, 139, 210);
+    /// Yellow.
+    pub const YELLOW: Color = Color::rgb(212, 167, 44);
+    /// Cyan.
+    pub const CYAN: Color = Color::rgb(42, 161, 152);
+    /// Orange.
+    pub const ORANGE: Color = Color::rgb(203, 75, 22);
+
+    /// Opaque color from RGB bytes.
+    pub const fn rgb(r: u8, g: u8, b: u8) -> Color {
+        Color { r, g, b, a: 255 }
+    }
+    /// Color from RGBA bytes.
+    pub const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Color {
+        Color { r, g, b, a }
+    }
+    /// Opaque color from a `0xRRGGBB` hex integer.
+    pub const fn from_hex(hex: u32) -> Color {
+        Color::rgb(((hex >> 16) & 0xff) as u8, ((hex >> 8) & 0xff) as u8, (hex & 0xff) as u8)
+    }
+}
+
+/// Mouse button reported by [`crate::Canvas`] pointer callbacks.
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+#[non_exhaustive]
+pub enum MouseButton {
+    /// Primary (left) mouse button.
+    Left,
+    /// Secondary (right) mouse button.
+    Right,
+    /// Middle mouse button.
+    Middle,
+}
+
+/// One portable 2D drawing command in a [`crate::Canvas`] display list (built with [`Painter`]).
+/// All coordinates and sizes are logical pixels (origin top-left) and sanitized finite numbers.
+#[derive(Clone, PartialEq, Debug)]
+#[non_exhaustive]
+pub enum DrawCmd {
+    /// Fill the entire canvas with a solid color.
+    Clear(Color),
+    /// Fill an axis-aligned rectangle.
+    FillRect {
+        /// Left edge.
+        x: f32,
+        /// Top edge.
+        y: f32,
+        /// Width.
+        w: f32,
+        /// Height.
+        h: f32,
+        /// Fill color.
+        color: Color,
+    },
+    /// Stroke an axis-aligned rectangle outline.
+    StrokeRect {
+        /// Left edge.
+        x: f32,
+        /// Top edge.
+        y: f32,
+        /// Width.
+        w: f32,
+        /// Height.
+        h: f32,
+        /// Stroke color.
+        color: Color,
+        /// Line width in logical pixels.
+        width: f32,
+    },
+    /// Fill a rounded rectangle.
+    FillRoundedRect {
+        /// Left edge.
+        x: f32,
+        /// Top edge.
+        y: f32,
+        /// Width.
+        w: f32,
+        /// Height.
+        h: f32,
+        /// Corner radius.
+        radius: f32,
+        /// Fill color.
+        color: Color,
+    },
+    /// Stroke a rounded rectangle outline.
+    StrokeRoundedRect {
+        /// Left edge.
+        x: f32,
+        /// Top edge.
+        y: f32,
+        /// Width.
+        w: f32,
+        /// Height.
+        h: f32,
+        /// Corner radius.
+        radius: f32,
+        /// Stroke color.
+        color: Color,
+        /// Line width in logical pixels.
+        width: f32,
+    },
+    /// Draw a straight line segment.
+    Line {
+        /// Start x.
+        x1: f32,
+        /// Start y.
+        y1: f32,
+        /// End x.
+        x2: f32,
+        /// End y.
+        y2: f32,
+        /// Stroke color.
+        color: Color,
+        /// Line width in logical pixels.
+        width: f32,
+    },
+    /// Draw an open connected sequence of line segments.
+    Polyline {
+        /// Vertices in logical pixels (at least 2).
+        points: Vec<(f32, f32)>,
+        /// Stroke color.
+        color: Color,
+        /// Line width in logical pixels.
+        width: f32,
+    },
+    /// Fill a closed polygon.
+    FillPolygon {
+        /// Vertices in logical pixels (at least 3).
+        points: Vec<(f32, f32)>,
+        /// Fill color.
+        color: Color,
+    },
+    /// Fill an ellipse inscribed in `(x, y, w, h)`.
+    FillEllipse {
+        /// Left edge.
+        x: f32,
+        /// Top edge.
+        y: f32,
+        /// Width.
+        w: f32,
+        /// Height.
+        h: f32,
+        /// Fill color.
+        color: Color,
+    },
+    /// Stroke an ellipse inscribed in `(x, y, w, h)`.
+    StrokeEllipse {
+        /// Left edge.
+        x: f32,
+        /// Top edge.
+        y: f32,
+        /// Width.
+        w: f32,
+        /// Height.
+        h: f32,
+        /// Stroke color.
+        color: Color,
+        /// Line width in logical pixels.
+        width: f32,
+    },
+    /// Draw single-line text with top-left origin at `(x, y)`.
+    Text {
+        /// Left edge.
+        x: f32,
+        /// Top edge.
+        y: f32,
+        /// UTF-8 text.
+        text: String,
+        /// Text color.
+        color: Color,
+        /// Font size in logical points (`4.0..=256.0`).
+        size: f32,
+        /// Use a fixed-pitch font when `true`.
+        monospace: bool,
+    },
+    /// Draw an RGBA image scaled to `(x, y, w, h)`.
+    Image {
+        /// Left edge.
+        x: f32,
+        /// Top edge.
+        y: f32,
+        /// Target width.
+        w: f32,
+        /// Target height.
+        h: f32,
+        /// Valid RGBA pixel data.
+        image: ImageData,
+    },
+    /// Push a rectangular clip region intersected with the current clip.
+    PushClip {
+        /// Left edge.
+        x: f32,
+        /// Top edge.
+        y: f32,
+        /// Width.
+        w: f32,
+        /// Height.
+        h: f32,
+    },
+    /// Restore the clip region prior to the matching [`DrawCmd::PushClip`].
+    PopClip,
+}
+
+/// Maximum drawing commands retained in one [`Painter`] frame.
+const MAX_DRAW_CMDS: usize = 100_000;
+/// Maximum vertices per polyline or polygon command.
+const MAX_DRAW_POINTS: usize = 32_768;
+/// Maximum clip nesting depth.
+const MAX_CLIP_DEPTH: u32 = 32;
+
+fn coord(v: f32) -> Option<f32> {
+    v.is_finite().then(|| v.clamp(-(MAX_PX as f32), MAX_PX as f32))
+}
+fn extent(v: f32) -> Option<f32> {
+    (v.is_finite() && v > 0.0).then(|| v.min(MAX_PX as f32))
+}
+fn stroke_width(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.5, 128.0)
+    } else {
+        1.0
+    }
+}
+
+/// Portable 2D drawing builder passed to [`crate::Canvas::draw`] and [`crate::Canvas::on_paint`].
+///
+/// Non-finite coordinates, degenerate shapes and unmatched clip pops are ignored so callers can
+/// never trigger backend panics or graphics state corruption.
+#[derive(Clone, Debug, Default)]
+pub struct Painter {
+    cmds: Vec<DrawCmd>,
+    clip_depth: u32,
+}
+
+impl Painter {
+    /// An empty painter.
+    pub fn new() -> Painter {
+        Painter::default()
+    }
+    fn push(&mut self, cmd: DrawCmd) {
+        if self.cmds.len() < MAX_DRAW_CMDS {
+            self.cmds.push(cmd);
+        }
+    }
+    /// Fill the entire canvas with `color`.
+    pub fn clear(&mut self, color: Color) {
+        self.push(DrawCmd::Clear(color));
+    }
+    /// Fill an axis-aligned rectangle.
+    pub fn fill_rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: Color) {
+        if let (Some(x), Some(y), Some(w), Some(h)) = (coord(x), coord(y), extent(w), extent(h)) {
+            self.push(DrawCmd::FillRect { x, y, w, h, color });
+        }
+    }
+    /// Stroke an axis-aligned rectangle outline.
+    pub fn stroke_rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: Color, width: f32) {
+        if let (Some(x), Some(y), Some(w), Some(h)) = (coord(x), coord(y), extent(w), extent(h)) {
+            self.push(DrawCmd::StrokeRect {
+                x,
+                y,
+                w,
+                h,
+                color,
+                width: stroke_width(width),
+            });
+        }
+    }
+    /// Fill a rounded rectangle (`radius` clamped to half the shorter side).
+    pub fn fill_rounded_rect(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, color: Color) {
+        if let (Some(x), Some(y), Some(w), Some(h)) = (coord(x), coord(y), extent(w), extent(h)) {
+            let r = if radius.is_finite() {
+                radius.clamp(0.0, (w.min(h)) * 0.5)
+            } else {
+                0.0
+            };
+            self.push(DrawCmd::FillRoundedRect {
+                x,
+                y,
+                w,
+                h,
+                radius: r,
+                color,
+            });
+        }
+    }
+    /// Stroke a rounded rectangle outline.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stroke_rounded_rect(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radius: f32,
+        color: Color,
+        width: f32,
+    ) {
+        if let (Some(x), Some(y), Some(w), Some(h)) = (coord(x), coord(y), extent(w), extent(h)) {
+            let r = if radius.is_finite() {
+                radius.clamp(0.0, (w.min(h)) * 0.5)
+            } else {
+                0.0
+            };
+            self.push(DrawCmd::StrokeRoundedRect {
+                x,
+                y,
+                w,
+                h,
+                radius: r,
+                color,
+                width: stroke_width(width),
+            });
+        }
+    }
+    /// Draw a straight line segment from `(x1, y1)` to `(x2, y2)`.
+    pub fn line(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, color: Color, width: f32) {
+        if let (Some(x1), Some(y1), Some(x2), Some(y2)) =
+            (coord(x1), coord(y1), coord(x2), coord(y2))
+        {
+            self.push(DrawCmd::Line {
+                x1,
+                y1,
+                x2,
+                y2,
+                color,
+                width: stroke_width(width),
+            });
+        }
+    }
+    /// Draw an open polyline connecting `points`.
+    pub fn polyline(&mut self, points: &[(f32, f32)], color: Color, width: f32) {
+        let pts: Vec<(f32, f32)> = points
+            .iter()
+            .take(MAX_DRAW_POINTS)
+            .filter_map(|&(x, y)| Some((coord(x)?, coord(y)?)))
+            .collect();
+        if pts.len() >= 2 {
+            self.push(DrawCmd::Polyline {
+                points: pts,
+                color,
+                width: stroke_width(width),
+            });
+        }
+    }
+    /// Fill a closed polygon defined by `points`.
+    pub fn fill_polygon(&mut self, points: &[(f32, f32)], color: Color) {
+        let pts: Vec<(f32, f32)> = points
+            .iter()
+            .take(MAX_DRAW_POINTS)
+            .filter_map(|&(x, y)| Some((coord(x)?, coord(y)?)))
+            .collect();
+        if pts.len() >= 3 {
+            self.push(DrawCmd::FillPolygon { points: pts, color });
+        }
+    }
+    /// Fill an ellipse inscribed in `(x, y, w, h)`.
+    pub fn fill_ellipse(&mut self, x: f32, y: f32, w: f32, h: f32, color: Color) {
+        if let (Some(x), Some(y), Some(w), Some(h)) = (coord(x), coord(y), extent(w), extent(h)) {
+            self.push(DrawCmd::FillEllipse { x, y, w, h, color });
+        }
+    }
+    /// Stroke an ellipse inscribed in `(x, y, w, h)`.
+    pub fn stroke_ellipse(&mut self, x: f32, y: f32, w: f32, h: f32, color: Color, width: f32) {
+        if let (Some(x), Some(y), Some(w), Some(h)) = (coord(x), coord(y), extent(w), extent(h)) {
+            self.push(DrawCmd::StrokeEllipse {
+                x,
+                y,
+                w,
+                h,
+                color,
+                width: stroke_width(width),
+            });
+        }
+    }
+    /// Convenience: fill a circle centered at `(cx, cy)` with radius `r`.
+    pub fn fill_circle(&mut self, cx: f32, cy: f32, r: f32, color: Color) {
+        if r.is_finite() && r > 0.0 {
+            self.fill_ellipse(cx - r, cy - r, r * 2.0, r * 2.0, color);
+        }
+    }
+    /// Convenience: stroke a circle centered at `(cx, cy)` with radius `r`.
+    pub fn stroke_circle(&mut self, cx: f32, cy: f32, r: f32, color: Color, width: f32) {
+        if r.is_finite() && r > 0.0 {
+            self.stroke_ellipse(cx - r, cy - r, r * 2.0, r * 2.0, color, width);
+        }
+    }
+    /// Draw text with its top-left corner at `(x, y)` at `size` points.
+    pub fn text(&mut self, x: f32, y: f32, text: &str, color: Color, size: f32, monospace: bool) {
+        if text.is_empty() {
+            return;
+        }
+        if let (Some(x), Some(y)) = (coord(x), coord(y)) {
+            let size = if size.is_finite() {
+                size.clamp(4.0, 256.0)
+            } else {
+                12.0
+            };
+            self.push(DrawCmd::Text {
+                x,
+                y,
+                text: text.to_string(),
+                color,
+                size,
+                monospace,
+            });
+        }
+    }
+    /// Draw a valid [`ImageData`] scaled into `(x, y, w, h)`.
+    pub fn image(&mut self, x: f32, y: f32, w: f32, h: f32, image: &ImageData) {
+        if !image.is_valid() {
+            return;
+        }
+        if let (Some(x), Some(y), Some(w), Some(h)) = (coord(x), coord(y), extent(w), extent(h)) {
+            self.push(DrawCmd::Image {
+                x,
+                y,
+                w,
+                h,
+                image: image.clone(),
+            });
+        }
+    }
+    /// Push a rectangular clip region (automatically balanced when the frame finishes).
+    pub fn push_clip(&mut self, x: f32, y: f32, w: f32, h: f32) {
+        if self.clip_depth >= MAX_CLIP_DEPTH {
+            return;
+        }
+        if let (Some(x), Some(y), Some(w), Some(h)) = (coord(x), coord(y), extent(w), extent(h)) {
+            self.clip_depth += 1;
+            self.push(DrawCmd::PushClip { x, y, w, h });
+        }
+    }
+    /// Pop the most recent clip region (no-op if none active).
+    pub fn pop_clip(&mut self) {
+        if self.clip_depth > 0 {
+            self.clip_depth -= 1;
+            self.push(DrawCmd::PopClip);
+        }
+    }
+    /// Inspect the recorded drawing commands.
+    pub fn commands(&self) -> &[DrawCmd] {
+        &self.cmds
+    }
+    /// Finalize the display list, balancing any unclosed `push_clip` calls.
+    pub(crate) fn finish(mut self) -> Vec<DrawCmd> {
+        while self.clip_depth > 0 {
+            self.clip_depth -= 1;
+            self.cmds.push(DrawCmd::PopClip);
+        }
+        self.cmds
+    }
+}
+
+/// Visual style of one [`TextSpan`] in a [`crate::RichText`] widget.
+#[derive(Clone, PartialEq, Debug)]
+pub struct TextStyle {
+    /// Optional foreground (text) color; `None` uses the platform default (or link color for links).
+    pub fg: Option<Color>,
+    /// Optional background highlight color.
+    pub bg: Option<Color>,
+    /// Bold weight.
+    pub bold: bool,
+    /// Italic style.
+    pub italic: bool,
+    /// Underline decoration.
+    pub underline: bool,
+    /// Strikethrough decoration.
+    pub strikethrough: bool,
+    /// Fixed-pitch font.
+    pub monospace: bool,
+    /// Font size scale relative to the default UI font (`0.5..=4.0`, default `1.0`).
+    pub scale: f32,
+    /// Optional hyperlink target; makes the span clickable and fires [`crate::RichText::on_link`].
+    pub link: Option<String>,
+}
+
+impl Default for TextStyle {
+    fn default() -> Self {
+        TextStyle {
+            fg: None,
+            bg: None,
+            bold: false,
+            italic: false,
+            underline: false,
+            strikethrough: false,
+            monospace: false,
+            scale: 1.0,
+            link: None,
+        }
+    }
+}
+
+impl TextStyle {
+    /// Default unstyled text.
+    pub fn new() -> TextStyle {
+        TextStyle::default()
+    }
+    /// Set foreground color.
+    pub fn fg(mut self, c: Color) -> Self {
+        self.fg = Some(c);
+        self
+    }
+    /// Set background highlight color.
+    pub fn bg(mut self, c: Color) -> Self {
+        self.bg = Some(c);
+        self
+    }
+    /// Enable bold weight.
+    pub fn bold(mut self) -> Self {
+        self.bold = true;
+        self
+    }
+    /// Enable italic style.
+    pub fn italic(mut self) -> Self {
+        self.italic = true;
+        self
+    }
+    /// Enable underline.
+    pub fn underline(mut self) -> Self {
+        self.underline = true;
+        self
+    }
+    /// Enable strikethrough.
+    pub fn strikethrough(mut self) -> Self {
+        self.strikethrough = true;
+        self
+    }
+    /// Use fixed-pitch font.
+    pub fn monospace(mut self) -> Self {
+        self.monospace = true;
+        self
+    }
+    /// Relative font scale, clamped to `0.5..=4.0`.
+    pub fn scale(mut self, s: f32) -> Self {
+        self.scale = if s.is_finite() {
+            s.clamp(0.5, 4.0)
+        } else {
+            1.0
+        };
+        self
+    }
+    /// Mark this span as a clickable hyperlink targeting `url` (non-empty).
+    pub fn link(mut self, url: impl Into<String>) -> Self {
+        let u = url.into();
+        if !u.is_empty() {
+            self.link = Some(u);
+            self.underline = true;
+        }
+        self
+    }
+    /// Return a normalized copy with finite clamped `scale`.
+    pub(crate) fn normalized(mut self) -> Self {
+        self.scale = if self.scale.is_finite() {
+            self.scale.clamp(0.5, 4.0)
+        } else {
+            1.0
+        };
+        if self.link.as_deref() == Some("") {
+            self.link = None;
+        }
+        self
+    }
+}
+
+/// One styled run of text in a [`crate::RichText`] document.
+#[derive(Clone, PartialEq, Debug)]
+pub struct TextSpan {
+    /// UTF-8 text of the run.
+    pub text: String,
+    /// Visual style and optional link target.
+    pub style: TextStyle,
+}
+
+impl TextSpan {
+    /// An unstyled text run.
+    pub fn plain(text: impl Into<String>) -> TextSpan {
+        TextSpan {
+            text: text.into(),
+            style: TextStyle::default(),
+        }
+    }
+    /// A styled text run.
+    pub fn styled(text: impl Into<String>, style: TextStyle) -> TextSpan {
+        TextSpan {
+            text: text.into(),
+            style: style.normalized(),
+        }
+    }
+}
+
+/// Convenience builder for structured [`crate::RichText`] documents (headings, paragraphs, quotes,
+/// code blocks, colored badges, and clickable links).
+#[derive(Clone, Debug, Default)]
+pub struct RichDoc {
+    spans: Vec<TextSpan>,
+}
+
+impl RichDoc {
+    /// Start an empty document.
+    pub fn new() -> RichDoc {
+        RichDoc::default()
+    }
+    /// Append plain text.
+    pub fn plain(&mut self, text: impl Into<String>) -> &mut Self {
+        let s = text.into();
+        if !s.is_empty() {
+            self.spans.push(TextSpan::plain(s));
+        }
+        self
+    }
+    /// Append styled text.
+    pub fn styled(&mut self, text: impl Into<String>, style: TextStyle) -> &mut Self {
+        let s = text.into();
+        if !s.is_empty() {
+            self.spans.push(TextSpan::styled(s, style));
+        }
+        self
+    }
+    /// Append a newline.
+    pub fn newline(&mut self) -> &mut Self {
+        self.spans.push(TextSpan::plain("\n"));
+        self
+    }
+    /// Append a heading (`level`: 1 = largest, 2 = medium, 3+ = subheading) followed by a blank line.
+    pub fn heading(&mut self, level: u8, text: &str) -> &mut Self {
+        let scale = match level {
+            0 | 1 => 1.6,
+            2 => 1.32,
+            _ => 1.15,
+        };
+        self.styled(format!("{text}\n\n"), TextStyle::new().bold().scale(scale))
+    }
+    /// Append a body paragraph followed by a blank line.
+    pub fn paragraph(&mut self, text: &str) -> &mut Self {
+        self.plain(format!("{text}\n\n"))
+    }
+    /// Append an italic indented blockquote line.
+    pub fn quote(&mut self, text: &str) -> &mut Self {
+        self.styled(
+            format!("  │ {text}\n"),
+            TextStyle::new().italic().fg(Color::rgb(96, 108, 120)),
+        )
+    }
+    /// Append a monospace preformatted code block.
+    pub fn code_block(&mut self, code: &str) -> &mut Self {
+        let content = if code.ends_with('\n') {
+            format!("{code}\n")
+        } else {
+            format!("{code}\n\n")
+        };
+        self.styled(
+            content,
+            TextStyle::new()
+                .monospace()
+                .bg(Color::rgb(242, 244, 248))
+                .fg(Color::rgb(30, 41, 59)),
+        )
+    }
+    /// Append a clickable hyperlink.
+    pub fn link(&mut self, label: &str, target: &str) -> &mut Self {
+        self.styled(
+            label,
+            TextStyle::new()
+                .fg(Color::rgb(24, 100, 190))
+                .link(target),
+        )
+    }
+    /// Borrow the accumulated spans.
+    pub fn spans(&self) -> &[TextSpan] {
+        &self.spans
+    }
+    /// Consume into the owned span vector.
+    pub fn into_spans(self) -> Vec<TextSpan> {
+        self.spans
+    }
+}

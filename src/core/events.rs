@@ -36,6 +36,14 @@ pub enum Ev {
     Cancel,
     /// Calendar: the user picked a date.
     Date,
+    /// Canvas: mouse button pressed.
+    MouseDown,
+    /// Canvas: mouse button released.
+    MouseUp,
+    /// Canvas: pointer moved.
+    MouseMove,
+    /// RichText: hyperlink clicked.
+    LinkClicked,
 }
 
 impl Ev {
@@ -60,6 +68,10 @@ impl Ev {
             Event::Submit => Ev::Submit,
             Event::Cancel => Ev::Cancel,
             Event::DateChanged(_) => Ev::Date,
+            Event::MouseDown { .. } => Ev::MouseDown,
+            Event::MouseUp { .. } => Ev::MouseUp,
+            Event::MouseMove { .. } => Ev::MouseMove,
+            Event::LinkClicked(_) => Ev::LinkClicked,
             #[allow(unreachable_patterns)]
             _ => return None,
         })

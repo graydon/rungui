@@ -742,6 +742,9 @@ unsafe extern "system" {
     pub fn ReleaseDC(h: HWND, dc: isize) -> i32;
     pub fn GetSysColorBrush(i: i32) -> isize;
     pub fn FillRect(dc: isize, r: *const RECT, brush: isize) -> i32;
+    pub fn BeginPaint(h: HWND, ps: *mut PAINTSTRUCT) -> isize;
+    pub fn EndPaint(h: HWND, ps: *const PAINTSTRUCT) -> BOOL;
+    pub fn GetSysColor(index: i32) -> u32;
     pub fn InvalidateRect(h: HWND, r: *const RECT, erase: BOOL) -> BOOL;
     pub fn SetWindowLongPtrW(h: HWND, idx: i32, v: isize) -> isize;
     pub fn GetWindowLongPtrW(h: HWND, idx: i32) -> isize;
@@ -768,6 +771,65 @@ unsafe extern "system" {
     pub fn GetDeviceCaps(dc: isize, idx: i32) -> i32;
     pub fn CreateCompatibleDC(dc: isize) -> isize;
     pub fn DeleteDC(dc: isize) -> BOOL;
+    pub fn CreateCompatibleBitmap(dc: isize, cx: i32, cy: i32) -> isize;
+    pub fn CreateSolidBrush(color: u32) -> isize;
+    pub fn CreatePen(style: i32, width: i32, color: u32) -> isize;
+    pub fn CreateFontW(
+        height: i32,
+        width: i32,
+        escapement: i32,
+        orientation: i32,
+        weight: i32,
+        italic: u32,
+        underline: u32,
+        strikeout: u32,
+        charset: u32,
+        out_prec: u32,
+        clip_prec: u32,
+        quality: u32,
+        pitch_and_family: u32,
+        face: *const u16,
+    ) -> isize;
+    pub fn MoveToEx(dc: isize, x: i32, y: i32, prev: *mut POINT) -> BOOL;
+    pub fn LineTo(dc: isize, x: i32, y: i32) -> BOOL;
+    pub fn Rectangle(dc: isize, left: i32, top: i32, right: i32, bottom: i32) -> BOOL;
+    pub fn RoundRect(
+        dc: isize,
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+        w: i32,
+        h: i32,
+    ) -> BOOL;
+    pub fn Ellipse(dc: isize, left: i32, top: i32, right: i32, bottom: i32) -> BOOL;
+    pub fn Polyline(dc: isize, pts: *const POINT, count: i32) -> BOOL;
+    pub fn Polygon(dc: isize, pts: *const POINT, count: i32) -> BOOL;
+    pub fn SetTextColor(dc: isize, color: u32) -> u32;
+    pub fn ExtTextOutW(
+        dc: isize,
+        x: i32,
+        y: i32,
+        options: u32,
+        lprect: *const RECT,
+        s: *const u16,
+        c: u32,
+        dx: *const i32,
+    ) -> BOOL;
+    pub fn SaveDC(dc: isize) -> i32;
+    pub fn RestoreDC(dc: isize, saved: i32) -> BOOL;
+    pub fn IntersectClipRect(dc: isize, l: i32, t: i32, r: i32, b: i32) -> i32;
+    pub fn BitBlt(
+        dst: isize,
+        x: i32,
+        y: i32,
+        cx: i32,
+        cy: i32,
+        src: isize,
+        x1: i32,
+        y1: i32,
+        rop: u32,
+    ) -> BOOL;
     pub fn CreateDIBSection(
         dc: isize,
         bmi: *const BITMAPINFOHEADER,
@@ -846,6 +908,103 @@ unsafe extern "system" {
 }
 
 // notification codes and messages that were bare numbers in the backend
+pub const WM_PAINT: u32 = 0x000F;
+pub const WM_RBUTTONDOWN: u32 = 0x0204;
+pub const WM_RBUTTONUP: u32 = 0x0205;
+pub const WM_MBUTTONDOWN: u32 = 0x0207;
+pub const WM_MBUTTONUP: u32 = 0x0208;
+pub const PS_SOLID: i32 = 0;
+pub const SRCCOPY: u32 = 0x00CC0020;
+pub const FW_NORMAL: i32 = 400;
+pub const DEFAULT_CHARSET: u32 = 1;
+pub const OUT_DEFAULT_PRECIS: u32 = 0;
+pub const CLIP_DEFAULT_PRECIS: u32 = 0;
+pub const CLEARTYPE_QUALITY: u32 = 5;
+pub const DEFAULT_PITCH: u32 = 0;
+pub const FIXED_PITCH: u32 = 1;
+pub const FF_MODERN: u32 = 0x30;
+pub const FF_SWISS: u32 = 0x20;
+pub const EM_SCROLLCARET: u32 = 0x00B7;
+pub const ES_READONLY: u32 = 0x0800;
+pub const EM_REPLACESEL: u32 = 0x00C2;
+pub const EM_EXLIMITTEXT: u32 = 0x0435;
+pub const EM_EXSETSEL: u32 = 0x0437;
+pub const EM_SETBKGNDCOLOR: u32 = 0x0443;
+pub const EM_SETCHARFORMAT: u32 = 0x0444;
+pub const EM_SETEVENTMASK: u32 = 0x0445;
+pub const EM_SETTARGETDEVICE: u32 = 0x0448;
+pub const SCF_SELECTION: usize = 0x0001;
+pub const ENM_LINK: u32 = 0x0400_0000;
+pub const EN_LINK: i32 = 0x070B;
+pub const CFM_BOLD: u32 = 0x0000_0001;
+pub const CFM_ITALIC: u32 = 0x0000_0002;
+pub const CFM_UNDERLINE: u32 = 0x0000_0004;
+pub const CFM_STRIKEOUT: u32 = 0x0000_0008;
+pub const CFM_LINK: u32 = 0x0000_0020;
+pub const CFM_FACE: u32 = 0x2000_0000;
+pub const CFM_COLOR: u32 = 0x4000_0000;
+pub const CFM_SIZE: u32 = 0x8000_0000;
+pub const CFM_BACKCOLOR: u32 = 0x0400_0000;
+pub const CFE_BOLD: u32 = 0x0001;
+pub const CFE_ITALIC: u32 = 0x0002;
+pub const CFE_UNDERLINE: u32 = 0x0004;
+pub const CFE_STRIKEOUT: u32 = 0x0008;
+pub const CFE_LINK: u32 = 0x0020;
+pub const CFE_AUTOBACKCOLOR: u32 = 0x0400_0000;
+pub const CFE_AUTOCOLOR: u32 = 0x4000_0000;
+
+#[repr(C)]
+#[derive(Default)]
+pub struct PAINTSTRUCT {
+    pub hdc: isize,
+    pub fErase: BOOL,
+    pub rcPaint: RECT,
+    pub fRestore: BOOL,
+    pub fIncUpdate: BOOL,
+    pub rgbReserved: [u8; 32],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+pub struct CHARRANGE {
+    pub cpMin: i32,
+    pub cpMax: i32,
+}
+
+#[repr(C)]
+pub struct ENLINK {
+    pub nmhdr: NMHDR,
+    pub msg: u32,
+    pub wParam: WPARAM,
+    pub lParam: LPARAM,
+    pub chrg: CHARRANGE,
+}
+
+#[repr(C)]
+pub struct CHARFORMAT2W {
+    pub cbSize: u32,
+    pub dwMask: u32,
+    pub dwEffects: u32,
+    pub yHeight: i32,
+    pub yOffset: i32,
+    pub crTextColor: u32,
+    pub bCharSet: u8,
+    pub bPitchAndFamily: u8,
+    pub szFaceName: [u16; 32],
+    pub wWeight: u16,
+    pub sSpacing: i16,
+    pub crBackColor: u32,
+    pub lcid: u32,
+    pub dwReserved: u32,
+    pub sStyle: i16,
+    pub wKerning: u16,
+    pub bUnderlineType: u8,
+    pub bAnimation: u8,
+    pub bRevAuthor: u8,
+    pub bUnderlineColor: u8,
+}
+const _: () = assert!(std::mem::size_of::<CHARFORMAT2W>() == 116);
+
 pub const BN_CLICKED: u32 = 0;
 pub const CBN_SELCHANGE: u32 = 1;
 pub const LBN_SELCHANGE: u32 = 1;

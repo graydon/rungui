@@ -41,6 +41,7 @@ const CLS_WINDOW: &str = "RunguiWindow";
 const CLS_CONTAINER: &str = "RunguiContainer";
 const CLS_MSG: &str = "RunguiMessage";
 const CLS_SASH: &str = "RunguiSash";
+const CLS_CANVAS: &str = "RunguiCanvas";
 /// Posted to the message window: re-check a table's selection once the burst of notifications is over.
 const WM_SELCHECK: u32 = WM_APP + 2;
 /// Posted to the message window: deliver queued tree expand/collapse events outside the notification.
@@ -131,6 +132,11 @@ struct W {
     last_multi: Vec<usize>,
     // Calendar: the date last reported or pushed
     date: Option<Date>,
+    // Canvas: retained 2D display list
+    canvas_cmds: Vec<DrawCmd>,
+    // RichText: UTF-16 character length (with `\r` line breaks) and link ranges `[start, end)`
+    rich_len: u32,
+    rich_links: Vec<(u32, u32, String)>,
 }
 
 impl W {
@@ -180,6 +186,9 @@ impl W {
             multi: false,
             last_multi: vec![],
             date: None,
+            canvas_cmds: vec![],
+            rich_len: 0,
+            rich_links: vec![],
         }
     }
 }
@@ -642,6 +651,7 @@ impl Backend for Win32 {
             register_class(CLS_WINDOW, window_proc, (COLOR_BTNFACE + 1) as isize, inst);
             register_class(CLS_CONTAINER, window_proc, 0, inst);
             register_class(CLS_SASH, sash_proc, (COLOR_BTNFACE + 1) as isize, inst);
+            register_class(CLS_CANVAS, canvas_proc, 0, inst);
             register_class(CLS_MSG, msg_proc, 0, inst);
             let h = CreateWindowExW(
                 0,
@@ -1081,6 +1091,12 @@ fn create_impl(id: WidgetId, kind: Kind, parent: Option<WidgetId>) -> Result<()>
     }
     if kind == Kind::Sash {
         return create_sash_window(id, inst, p, phwnd, pwin);
+    }
+    if kind == Kind::Canvas {
+        return create_canvas_window(id, inst, p, phwnd, pwin);
+    }
+    if kind == Kind::RichText {
+        return create_rich_text_window(id, inst, p, phwnd, pwin);
     }
     create_control(id, kind, inst, p, phwnd, pwin)
 }
@@ -1609,6 +1625,8 @@ fn preferred_impl(id: WidgetId) -> Option<Size> {
             px(if mono { TEXT_AREA_MONO_W } else { TEXT_AREA_W }, dpi),
             line_h * TEXT_AREA_LINES + px(ENTRY_PAD_H, dpi),
         ),
+        Kind::RichText => (px(260, dpi), px(140, dpi)),
+        Kind::Canvas => (px(200, dpi), px(150, dpi)),
         Kind::Table => (px(TABLE.0, dpi), px(TABLE.1, dpi)),
         Kind::Tree => (px(TREE.0, dpi), px(TREE.1, dpi)),
         Kind::ComboBox => (
@@ -1850,6 +1868,11 @@ fn set_impl(id: WidgetId, prop: &Prop) {
         Prop::Orientation(o) => set_orientation(&tg, o),
         Prop::Monospace(on) => set_monospace(&tg, on),
         Prop::Wrap(on) => set_wrap(&tg, on),
+        Prop::Canvas(cmds) if tg.kind == Kind::Canvas => set_canvas(&tg, cmds),
+        Prop::RichSpans(spans) if tg.kind == Kind::RichText => set_rich_spans(&tg, spans),
+        Prop::RichAppend(spans) if tg.kind == Kind::RichText => append_rich_spans(&tg, spans),
+        Prop::ScrollToTop if tg.kind == Kind::RichText => scroll_rich(&tg, false),
+        Prop::ScrollToEnd if tg.kind == Kind::RichText => scroll_rich(&tg, true),
         Prop::Position { x, y } => set_position(&tg, x, y),
         Prop::MinSize(sz) => set_min_size(&tg, sz),
         Prop::Focus => set_focus(&tg),
@@ -2479,6 +2502,10 @@ fn on_notify(l: LPARAM) -> Option<LRESULT> {
                 on_spin_delta(cid, l);
             }
             Some(1) // we manage the value ourselves
+        }
+        Kind::RichText if code == EN_LINK && !muted() => {
+            on_rich_link(cid, l);
+            Some(0)
         }
         _ => None,
     }
@@ -4263,7 +4290,12 @@ fn set_monospace(tg: &Target, on: &bool) {
 
 /// `Prop::Wrap`.
 fn set_wrap(tg: &Target, on: &bool) {
-    let Target { id, kind, .. } = *tg;
+    let Target { id, kind, h, .. } = *tg;
+    if kind == Kind::RichText {
+        with_w(id, |w| w.wrap = *on);
+        send(h, EM_SETTARGETDEVICE, 0, if *on { 0 } else { 1 });
+        return;
+    }
     if kind == Kind::TextArea && get(id, |w| w.wrap) != Some(*on) {
         with_w(id, |w| w.wrap = *on);
         recreate_edit(id);
@@ -4543,6 +4575,558 @@ fn create_sash_window(
         s.by_hwnd.insert(h, id);
     });
     Ok(())
+}
+
+// ------------------------------------------------------------------ Canvas (double-buffered GDI)
+
+fn colorref(c: Color) -> u32 {
+    u32::from(c.r) | (u32::from(c.g) << 8) | (u32::from(c.b) << 16)
+}
+
+fn create_canvas_window(
+    id: WidgetId,
+    inst: isize,
+    p: WidgetId,
+    phwnd: HWND,
+    pwin: WidgetId,
+) -> Result<()> {
+    let h = create_window_raw(
+        0,
+        CLS_CANVAS,
+        WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_TABSTOP,
+        phwnd,
+        inst,
+    );
+    if h == 0 {
+        return Err(last_err("CreateWindowEx(canvas)"));
+    }
+    let mut w = W::new(Kind::Canvas, pwin, Some(p));
+    w.hwnd = h;
+    st(|s| {
+        s.widgets.insert(id, w);
+        s.by_hwnd.insert(h, id);
+    });
+    Ok(())
+}
+
+fn set_canvas(tg: &Target, cmds: &[DrawCmd]) {
+    with_w(tg.id, |w| w.canvas_cmds = cmds.to_vec());
+    unsafe {
+        InvalidateRect(tg.h, null(), 0);
+    }
+}
+
+unsafe extern "system" fn canvas_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    match catch_unwind(AssertUnwindSafe(|| canvas_msg(h, m, w, l))) {
+        Ok(Some(r)) => r,
+        _ => unsafe { DefWindowProcW(h, m, w, l) },
+    }
+}
+
+fn canvas_msg(h: HWND, m: u32, _w: WPARAM, l: LPARAM) -> Option<LRESULT> {
+    let id = id_of(h)?;
+    let dpi = dpi_of(id);
+    let xy = || {
+        let x = (l & 0xFFFF) as u16 as i16 as i32;
+        let y = ((l >> 16) & 0xFFFF) as u16 as i16 as i32;
+        (lp(x, dpi), lp(y, dpi))
+    };
+    match m {
+        WM_ERASEBKGND => Some(1),
+        WM_PAINT => {
+            let cmds = get(id, |x| x.canvas_cmds.clone()).unwrap_or_default();
+            unsafe { paint_canvas(h, dpi, &cmds) };
+            Some(0)
+        }
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN if !muted() => {
+            let (x, y) = xy();
+            let button = match m {
+                WM_RBUTTONDOWN => MouseButton::Right,
+                WM_MBUTTONDOWN => MouseButton::Middle,
+                _ => MouseButton::Left,
+            };
+            emit(id, Event::MouseDown { x, y, button });
+            Some(0)
+        }
+        WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP if !muted() => {
+            let (x, y) = xy();
+            let button = match m {
+                WM_RBUTTONUP => MouseButton::Right,
+                WM_MBUTTONUP => MouseButton::Middle,
+                _ => MouseButton::Left,
+            };
+            emit(id, Event::MouseUp { x, y, button });
+            Some(0)
+        }
+        WM_MOUSEMOVE if !muted() => {
+            let (x, y) = xy();
+            emit(id, Event::MouseMove { x, y });
+            Some(0)
+        }
+        WM_CONTEXTMENU => {
+            if context_menu(id, l) {
+                Some(0)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+unsafe fn paint_canvas(h: HWND, dpi: u32, cmds: &[DrawCmd]) {
+    unsafe {
+        let mut ps = PAINTSTRUCT::default();
+        let screen_dc = BeginPaint(h, &mut ps);
+        if screen_dc == 0 {
+            return;
+        }
+        let mut rc = RECT::default();
+        GetClientRect(h, &mut rc);
+        let cw = (rc.right - rc.left).max(1);
+        let ch = (rc.bottom - rc.top).max(1);
+        let mem_dc = CreateCompatibleDC(screen_dc);
+        let bmp = CreateCompatibleBitmap(screen_dc, cw, ch);
+        let (dc, double) = if mem_dc != 0 && bmp != 0 {
+            let old = SelectObject(mem_dc, bmp);
+            (mem_dc, Some(old))
+        } else {
+            (screen_dc, None)
+        };
+        FillRect(dc, &rc, GetSysColorBrush(COLOR_WINDOW));
+        replay_gdi_cmds(dc, &rc, dpi, cmds);
+        if let Some(old) = double {
+            BitBlt(screen_dc, 0, 0, cw, ch, mem_dc, 0, 0, SRCCOPY);
+            SelectObject(mem_dc, old);
+        }
+        if bmp != 0 {
+            DeleteObject(bmp);
+        }
+        if mem_dc != 0 {
+            DeleteDC(mem_dc);
+        }
+        EndPaint(h, &ps);
+    }
+}
+
+unsafe fn replay_gdi_cmds(dc: isize, client: &RECT, dpi: u32, cmds: &[DrawCmd]) {
+    let sp = |v: f32| px(v.round() as i32, dpi);
+    let sw = |v: f32| px(v.round() as i32, dpi).max(1);
+    let mut clips = 0u32;
+    unsafe {
+        let null_brush = GetStockObject(NULL_BRUSH);
+        for cmd in cmds {
+            match cmd {
+                DrawCmd::Clear(c) => {
+                    let br = CreateSolidBrush(colorref(*c));
+                    FillRect(dc, client, br);
+                    DeleteObject(br);
+                }
+                DrawCmd::FillRect { x, y, w, h, color } => {
+                    let r = RECT {
+                        left: sp(*x),
+                        top: sp(*y),
+                        right: sp(x + w),
+                        bottom: sp(y + h),
+                    };
+                    let br = CreateSolidBrush(colorref(*color));
+                    FillRect(dc, &r, br);
+                    DeleteObject(br);
+                }
+                DrawCmd::StrokeRect {
+                    x,
+                    y,
+                    w,
+                    h,
+                    color,
+                    width,
+                } => {
+                    let pen = CreatePen(PS_SOLID, sw(*width), colorref(*color));
+                    let op = SelectObject(dc, pen);
+                    let ob = SelectObject(dc, null_brush);
+                    Rectangle(dc, sp(*x), sp(*y), sp(x + w), sp(y + h));
+                    SelectObject(dc, ob);
+                    SelectObject(dc, op);
+                    DeleteObject(pen);
+                }
+                DrawCmd::FillRoundedRect {
+                    x,
+                    y,
+                    w,
+                    h,
+                    radius,
+                    color,
+                } => {
+                    let br = CreateSolidBrush(colorref(*color));
+                    let pen = CreatePen(PS_SOLID, 1, colorref(*color));
+                    let op = SelectObject(dc, pen);
+                    let ob = SelectObject(dc, br);
+                    let d = sp(radius * 2.0);
+                    RoundRect(dc, sp(*x), sp(*y), sp(x + w), sp(y + h), d, d);
+                    SelectObject(dc, ob);
+                    SelectObject(dc, op);
+                    DeleteObject(pen);
+                    DeleteObject(br);
+                }
+                DrawCmd::StrokeRoundedRect {
+                    x,
+                    y,
+                    w,
+                    h,
+                    radius,
+                    color,
+                    width,
+                } => {
+                    let pen = CreatePen(PS_SOLID, sw(*width), colorref(*color));
+                    let op = SelectObject(dc, pen);
+                    let ob = SelectObject(dc, null_brush);
+                    let d = sp(radius * 2.0);
+                    RoundRect(dc, sp(*x), sp(*y), sp(x + w), sp(y + h), d, d);
+                    SelectObject(dc, ob);
+                    SelectObject(dc, op);
+                    DeleteObject(pen);
+                }
+                DrawCmd::Line {
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                    color,
+                    width,
+                } => {
+                    let pen = CreatePen(PS_SOLID, sw(*width), colorref(*color));
+                    let op = SelectObject(dc, pen);
+                    MoveToEx(dc, sp(*x1), sp(*y1), null_mut());
+                    LineTo(dc, sp(*x2), sp(*y2));
+                    SelectObject(dc, op);
+                    DeleteObject(pen);
+                }
+                DrawCmd::Polyline {
+                    points,
+                    color,
+                    width,
+                } => {
+                    let pts: Vec<POINT> = points
+                        .iter()
+                        .map(|&(px_, py_)| POINT {
+                            x: sp(px_),
+                            y: sp(py_),
+                        })
+                        .collect();
+                    let pen = CreatePen(PS_SOLID, sw(*width), colorref(*color));
+                    let op = SelectObject(dc, pen);
+                    Polyline(dc, pts.as_ptr(), pts.len() as i32);
+                    SelectObject(dc, op);
+                    DeleteObject(pen);
+                }
+                DrawCmd::FillPolygon { points, color } => {
+                    let pts: Vec<POINT> = points
+                        .iter()
+                        .map(|&(px_, py_)| POINT {
+                            x: sp(px_),
+                            y: sp(py_),
+                        })
+                        .collect();
+                    let br = CreateSolidBrush(colorref(*color));
+                    let pen = CreatePen(PS_SOLID, 1, colorref(*color));
+                    let op = SelectObject(dc, pen);
+                    let ob = SelectObject(dc, br);
+                    Polygon(dc, pts.as_ptr(), pts.len() as i32);
+                    SelectObject(dc, ob);
+                    SelectObject(dc, op);
+                    DeleteObject(pen);
+                    DeleteObject(br);
+                }
+                DrawCmd::FillEllipse { x, y, w, h, color } => {
+                    let br = CreateSolidBrush(colorref(*color));
+                    let pen = CreatePen(PS_SOLID, 1, colorref(*color));
+                    let op = SelectObject(dc, pen);
+                    let ob = SelectObject(dc, br);
+                    Ellipse(dc, sp(*x), sp(*y), sp(x + w), sp(y + h));
+                    SelectObject(dc, ob);
+                    SelectObject(dc, op);
+                    DeleteObject(pen);
+                    DeleteObject(br);
+                }
+                DrawCmd::StrokeEllipse {
+                    x,
+                    y,
+                    w,
+                    h,
+                    color,
+                    width,
+                } => {
+                    let pen = CreatePen(PS_SOLID, sw(*width), colorref(*color));
+                    let op = SelectObject(dc, pen);
+                    let ob = SelectObject(dc, null_brush);
+                    Ellipse(dc, sp(*x), sp(*y), sp(x + w), sp(y + h));
+                    SelectObject(dc, ob);
+                    SelectObject(dc, op);
+                    DeleteObject(pen);
+                }
+                DrawCmd::Text {
+                    x,
+                    y,
+                    text,
+                    color,
+                    size,
+                    monospace,
+                } => {
+                    let face = wide(if *monospace { "Consolas" } else { "Segoe UI" });
+                    let h_px = -((f64::from(*size) * f64::from(dpi) / 72.0).round() as i32).max(1);
+                    let pitch = if *monospace {
+                        FIXED_PITCH | FF_MODERN
+                    } else {
+                        DEFAULT_PITCH | FF_SWISS
+                    };
+                    let f = CreateFontW(
+                        h_px,
+                        0,
+                        0,
+                        0,
+                        FW_NORMAL,
+                        0,
+                        0,
+                        0,
+                        DEFAULT_CHARSET,
+                        OUT_DEFAULT_PRECIS,
+                        CLIP_DEFAULT_PRECIS,
+                        CLEARTYPE_QUALITY,
+                        pitch,
+                        face.as_ptr(),
+                    );
+                    let of = if f != 0 { SelectObject(dc, f) } else { 0 };
+                    SetBkMode(dc, TRANSPARENT);
+                    SetTextColor(dc, colorref(*color));
+                    let wtxt = wide(text);
+                    let len = wtxt.len().saturating_sub(1) as u32;
+                    ExtTextOutW(dc, sp(*x), sp(*y), 0, null(), wtxt.as_ptr(), len, null());
+                    if f != 0 {
+                        SelectObject(dc, of);
+                        DeleteObject(f);
+                    }
+                }
+                DrawCmd::Image {
+                    x,
+                    y,
+                    w,
+                    h,
+                    image,
+                } if image.is_valid() => {
+                    let hbmp = build_bitmap(image);
+                    if hbmp != 0 {
+                        let sdc = CreateCompatibleDC(dc);
+                        if sdc != 0 {
+                            let old = SelectObject(sdc, hbmp);
+                            let bf = BLENDFUNCTION {
+                                BlendOp: 0,
+                                BlendFlags: 0,
+                                SourceConstantAlpha: 255,
+                                AlphaFormat: 1,
+                            };
+                            AlphaBlend(
+                                dc,
+                                sp(*x),
+                                sp(*y),
+                                sp(*w).max(1),
+                                sp(*h).max(1),
+                                sdc,
+                                0,
+                                0,
+                                image.w as i32,
+                                image.h as i32,
+                                bf,
+                            );
+                            SelectObject(sdc, old);
+                            DeleteDC(sdc);
+                        }
+                        DeleteObject(hbmp);
+                    }
+                }
+                DrawCmd::PushClip { x, y, w, h } => {
+                    SaveDC(dc);
+                    IntersectClipRect(dc, sp(*x), sp(*y), sp(x + w), sp(y + h));
+                    clips += 1;
+                }
+                DrawCmd::PopClip => {
+                    if clips > 0 {
+                        RestoreDC(dc, -1);
+                        clips -= 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        while clips > 0 {
+            RestoreDC(dc, -1);
+            clips -= 1;
+        }
+    }
+}
+
+// ------------------------------------------------------------------ RichText (RichEdit)
+
+fn richedit_class() -> &'static str {
+    static CLASS: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    CLASS.get_or_init(|| unsafe {
+        if LoadLibraryW(wide("Msftedit.dll").as_ptr()) != 0 {
+            "RICHEDIT50W"
+        } else if LoadLibraryW(wide("Riched20.dll").as_ptr()) != 0 {
+            "RichEdit20W"
+        } else {
+            "EDIT"
+        }
+    })
+}
+
+fn create_rich_text_window(
+    id: WidgetId,
+    inst: isize,
+    p: WidgetId,
+    phwnd: HWND,
+    pwin: WidgetId,
+) -> Result<()> {
+    let cls = richedit_class();
+    let style =
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL;
+    let h = create_window_raw(WS_EX_CLIENTEDGE, cls, style, phwnd, inst);
+    if h == 0 {
+        return Err(last_err("CreateWindowEx(RichText)"));
+    }
+    let dpi = dpi_of(pwin);
+    send(h, WM_SETFONT, font(dpi) as usize, 1);
+    send(h, EM_EXLIMITTEXT, 0, i32::MAX as isize);
+    send(h, EM_SETEVENTMASK, 0, ENM_LINK as isize);
+    send(h, EM_SETBKGNDCOLOR, 0, unsafe { GetSysColor(COLOR_WINDOW) } as isize);
+    send(h, EM_SETTARGETDEVICE, 0, 0); // word wrap on by default
+    subclass(h);
+    let mut w = W::new(Kind::RichText, pwin, Some(p));
+    w.hwnd = h;
+    w.readonly = true;
+    st(|s| {
+        s.widgets.insert(id, w);
+        s.by_hwnd.insert(h, id);
+        if let Some(pw) = s.widgets.get_mut(&p) {
+            pw.children.push(id);
+        }
+    });
+    Ok(())
+}
+
+fn set_rich_spans(tg: &Target, spans: &[TextSpan]) {
+    let h = tg.h;
+    send(h, WM_SETREDRAW, 0, 0);
+    send(h, EM_SETSEL, 0, -1);
+    send(h, EM_REPLACESEL, 0, wide("").as_ptr() as isize);
+    with_w(tg.id, |w| {
+        w.rich_len = 0;
+        w.rich_links.clear();
+    });
+    append_rich_inner(tg.id, h, spans);
+    send(h, EM_SETSEL, 0, 0);
+    send(h, WM_SETREDRAW, 1, 0);
+    unsafe {
+        InvalidateRect(h, null(), 1);
+    }
+}
+
+fn append_rich_spans(tg: &Target, spans: &[TextSpan]) {
+    let h = tg.h;
+    send(h, WM_SETREDRAW, 0, 0);
+    append_rich_inner(tg.id, h, spans);
+    send(h, WM_SETREDRAW, 1, 0);
+    unsafe {
+        InvalidateRect(h, null(), 1);
+    }
+}
+
+fn append_rich_inner(id: WidgetId, h: HWND, spans: &[TextSpan]) {
+    // RichEdit uses `\r` (1 UTF-16 unit) for line breaks in `CHARRANGE`.
+    for span in spans {
+        if span.text.is_empty() {
+            continue;
+        }
+        let end = CHARRANGE { cpMin: -1, cpMax: -1 };
+        send(h, EM_EXSETSEL, 0, &end as *const _ as isize);
+        let st = &span.style;
+        let mut cf: CHARFORMAT2W = unsafe { std::mem::zeroed() };
+        cf.cbSize = std::mem::size_of::<CHARFORMAT2W>() as u32;
+        cf.dwMask = CFM_BOLD
+            | CFM_ITALIC
+            | CFM_UNDERLINE
+            | CFM_STRIKEOUT
+            | CFM_COLOR
+            | CFM_BACKCOLOR
+            | CFM_SIZE
+            | CFM_FACE
+            | CFM_LINK;
+        if st.bold {
+            cf.dwEffects |= CFE_BOLD;
+        }
+        if st.italic {
+            cf.dwEffects |= CFE_ITALIC;
+        }
+        if st.underline || st.link.is_some() {
+            cf.dwEffects |= CFE_UNDERLINE;
+        }
+        if st.strikethrough {
+            cf.dwEffects |= CFE_STRIKEOUT;
+        }
+        if st.link.is_some() {
+            cf.dwEffects |= CFE_LINK;
+        }
+        let fg = st.fg.or_else(|| st.link.is_some().then_some(Color::rgb(24, 100, 190)));
+        match fg {
+            Some(c) => cf.crTextColor = colorref(c),
+            None => cf.dwEffects |= CFE_AUTOCOLOR,
+        }
+        match st.bg {
+            Some(c) => cf.crBackColor = colorref(c),
+            None => cf.dwEffects |= CFE_AUTOBACKCOLOR,
+        }
+        // 10 pt base = 200 twips
+        cf.yHeight = (200.0 * f64::from(st.scale)).round() as i32;
+        let face = if st.monospace { "Consolas" } else { "Segoe UI" };
+        for (d, u) in cf.szFaceName.iter_mut().zip(face.encode_utf16()) {
+            *d = u;
+        }
+        send(h, EM_SETCHARFORMAT, SCF_SELECTION, &cf as *const _ as isize);
+        let normalized = span.text.replace("\r\n", "\r").replace('\n', "\r");
+        let u16_len = normalized.encode_utf16().filter(|u| *u != 0).count() as u32;
+        let wbuf = wide(&normalized);
+        send(h, EM_REPLACESEL, 0, wbuf.as_ptr() as isize);
+        with_w(id, |w| {
+            let start = w.rich_len;
+            w.rich_len = w.rich_len.saturating_add(u16_len);
+            if let Some(url) = &st.link {
+                w.rich_links.push((start, w.rich_len, url.clone()));
+            }
+        });
+    }
+}
+
+fn scroll_rich(tg: &Target, to_end: bool) {
+    let pos = if to_end { usize::MAX } else { 0 };
+    send(tg.h, EM_SETSEL, pos, pos as isize);
+    send(tg.h, EM_SCROLLCARET, 0, 0);
+}
+
+fn on_rich_link(cid: WidgetId, l: LPARAM) {
+    let en = unsafe { &*(l as *const ENLINK) };
+    if en.msg != WM_LBUTTONUP {
+        return;
+    }
+    let pos = en.chrg.cpMin.max(0) as u32;
+    let url = get(cid, |w| {
+        w.rich_links
+            .iter()
+            .find(|(s, e, _)| pos >= *s && pos < *e)
+            .map(|(_, _, u)| u.clone())
+    })
+    .flatten();
+    if let Some(url) = url {
+        emit(cid, Event::LinkClicked(url));
+    }
 }
 
 /// Create an ordinary native control under `p`.

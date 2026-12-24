@@ -86,6 +86,10 @@ thread_local! {
     /// Nesting depth of `run_modal` loops, and whether `quit` was asked for while inside one.
     static MODAL_DEPTH: Cell<u32> = const { Cell::new(0) };
     static QUIT_ASKED: Cell<bool> = const { Cell::new(false) };
+    /// Canvas display lists keyed by widget id.
+    static CANVAS_CMDS: RefCell<HashMap<WidgetId, Vec<DrawCmd>>> = RefCell::new(HashMap::new());
+    /// RichText link targets keyed by `(widget_id -> (GtkTextTag* as usize -> url))`.
+    static RICH_LINKS: RefCell<HashMap<WidgetId, HashMap<usize, String>>> = RefCell::new(HashMap::new());
 }
 
 fn get(id: WidgetId) -> Option<W> {
@@ -1146,6 +1150,8 @@ unsafe fn show_pages(notebook: P) {
 
 /// Natural-size floors for widgets whose GTK natural size is too small to use.
 const MIN_TEXT_AREA: Size = Size::new(240, 100);
+const MIN_RICH_TEXT: Size = Size::new(260, 140);
+const MIN_CANVAS: Size = Size::new(200, 150);
 const MIN_LIST_BOX: Size = Size::new(160, 100);
 const MIN_TABLE: Size = Size::new(240, 140);
 const MIN_RANGE_WIDTH: i32 = 160;
@@ -1217,7 +1223,10 @@ fn measure_chrome(kind: ChromeKind) -> Size {
 }
 
 fn has_inner(k: Kind) -> bool {
-    matches!(k, Kind::TextArea | Kind::ListBox | Kind::Table | Kind::Tree)
+    matches!(
+        k,
+        Kind::TextArea | Kind::RichText | Kind::ListBox | Kind::Table | Kind::Tree
+    )
 }
 
 /// ATK role to force for a node, when GTK's own would be wrong. Only roles whose ATK equivalent is
@@ -1387,6 +1396,8 @@ impl Backend for Gtk {
             }
             // forget the id first so late signals/idles find nothing
             WIDGETS.with(|m| m.borrow_mut().remove(&id));
+            CANVAS_CMDS.with(|m| m.borrow_mut().remove(&id));
+            RICH_LINKS.with(|m| m.borrow_mut().remove(&id));
             if let (Some(pid), Kind::MenuBar) = (w.parent, w.kind) {
                 upd(pid, |p| {
                     if p.menubar == w.w {
@@ -1419,6 +1430,8 @@ impl Backend for Gtk {
         let at_least = |s: Size, floor: Size| Size::new(s.w.max(floor.w), s.h.max(floor.h));
         match w.kind {
             Kind::TextArea => s = at_least(s, MIN_TEXT_AREA),
+            Kind::RichText => s = at_least(s, MIN_RICH_TEXT),
+            Kind::Canvas => s = at_least(s, MIN_CANVAS),
             Kind::ListBox => s = at_least(s, MIN_LIST_BOX),
             Kind::Table | Kind::Tree => s = at_least(s, MIN_TABLE),
             Kind::Slider | Kind::ProgressBar => s.w = s.w.max(MIN_RANGE_WIDTH),
@@ -1671,6 +1684,8 @@ unsafe fn create_inner(
             Kind::CheckBox | Kind::RadioButton => build_check(id, kind, &mut w),
             Kind::TextInput | Kind::PasswordInput => build_entry(id, kind, &mut w),
             Kind::TextArea => build_text_area(id, &mut w),
+            Kind::RichText => build_rich_text(id, &mut w),
+            Kind::Canvas => build_canvas(id, &mut w),
             Kind::ComboBox => build_combo(id, &mut w),
             Kind::ListBox => build_list(id, &mut w),
             Kind::Table | Kind::Tree => build_tree_view(id, kind, &mut w),
@@ -1745,7 +1760,12 @@ unsafe fn set_inner(id: WidgetId, w: &W, prop: &Prop) {
             Prop::ReadOnly(ro) => set_read_only(w, *ro),
             Prop::Indeterminate(on) => set_indeterminate(id, w, *on),
             Prop::Monospace(on) => set_monospace(w, *on),
-            Prop::Wrap(on) if w.kind == Kind::TextArea => set_wrap(w, *on),
+            Prop::Wrap(on) if matches!(w.kind, Kind::TextArea | Kind::RichText) => set_wrap(w, *on),
+            Prop::Canvas(cmds) if w.kind == Kind::Canvas => set_canvas(id, w, cmds),
+            Prop::RichSpans(spans) if w.kind == Kind::RichText => set_rich_spans(id, w, spans),
+            Prop::RichAppend(spans) if w.kind == Kind::RichText => append_rich_spans(id, w, spans),
+            Prop::ScrollToTop if w.kind == Kind::RichText => scroll_rich(w, false),
+            Prop::ScrollToEnd if w.kind == Kind::RichText => scroll_rich(w, true),
             Prop::Position { x, y } if w.kind == Kind::Window => set_position(id, w, *x, *y),
             Prop::MinSize(m) if w.kind == Kind::Window => set_min_size(w, m),
             Prop::Resizable(r) => set_resizable(id, w, *r),
@@ -2770,5 +2790,578 @@ unsafe fn build_sash(id: WidgetId, w: &mut W) {
         );
         connect(eb, b"enter-notify-event\0", h_sash_enter as *const (), id);
         w.w = eb;
+    }
+}
+
+// ------------------------------------------------------------------ Canvas (GtkDrawingArea + Cairo)
+
+fn gtk_mouse_button(btn: c_uint) -> Option<MouseButton> {
+    match btn {
+        BUTTON_PRIMARY => Some(MouseButton::Left),
+        BUTTON_SECONDARY => Some(MouseButton::Right),
+        BUTTON_MIDDLE => Some(MouseButton::Middle),
+        _ => None,
+    }
+}
+
+unsafe fn set_rgba(cr: P, c: Color) {
+    unsafe {
+        cairo_set_source_rgba(
+            cr,
+            f64::from(c.r) / 255.0,
+            f64::from(c.g) / 255.0,
+            f64::from(c.b) / 255.0,
+            f64::from(c.a) / 255.0,
+        );
+    }
+}
+
+unsafe fn rounded_rect_path(cr: P, x: f64, y: f64, w: f64, h: f64, r: f64) {
+    use std::f64::consts::FRAC_PI_2;
+    let r = r.min(w * 0.5).min(h * 0.5).max(0.0);
+    unsafe {
+        cairo_new_sub_path(cr);
+        cairo_arc(cr, x + w - r, y + r, r, -FRAC_PI_2, 0.0);
+        cairo_arc(cr, x + w - r, y + h - r, r, 0.0, FRAC_PI_2);
+        cairo_arc(cr, x + r, y + h - r, r, FRAC_PI_2, std::f64::consts::PI);
+        cairo_arc(cr, x + r, y + r, r, std::f64::consts::PI, 3.0 * FRAC_PI_2);
+        cairo_close_path(cr);
+    }
+}
+
+unsafe fn replay_canvas_cmds(cr: P, cmds: &[DrawCmd]) {
+    let mut clips = 0u32;
+    unsafe {
+        for cmd in cmds {
+            match cmd {
+                DrawCmd::Clear(c) => {
+                    set_rgba(cr, *c);
+                    cairo_paint(cr);
+                }
+                DrawCmd::FillRect { x, y, w, h, color } => {
+                    set_rgba(cr, *color);
+                    cairo_rectangle(cr, f64::from(*x), f64::from(*y), f64::from(*w), f64::from(*h));
+                    cairo_fill(cr);
+                }
+                DrawCmd::StrokeRect {
+                    x,
+                    y,
+                    w,
+                    h,
+                    color,
+                    width,
+                } => {
+                    set_rgba(cr, *color);
+                    cairo_set_line_width(cr, f64::from(*width));
+                    cairo_rectangle(cr, f64::from(*x), f64::from(*y), f64::from(*w), f64::from(*h));
+                    cairo_stroke(cr);
+                }
+                DrawCmd::FillRoundedRect {
+                    x,
+                    y,
+                    w,
+                    h,
+                    radius,
+                    color,
+                } => {
+                    set_rgba(cr, *color);
+                    rounded_rect_path(
+                        cr,
+                        f64::from(*x),
+                        f64::from(*y),
+                        f64::from(*w),
+                        f64::from(*h),
+                        f64::from(*radius),
+                    );
+                    cairo_fill(cr);
+                }
+                DrawCmd::StrokeRoundedRect {
+                    x,
+                    y,
+                    w,
+                    h,
+                    radius,
+                    color,
+                    width,
+                } => {
+                    set_rgba(cr, *color);
+                    cairo_set_line_width(cr, f64::from(*width));
+                    rounded_rect_path(
+                        cr,
+                        f64::from(*x),
+                        f64::from(*y),
+                        f64::from(*w),
+                        f64::from(*h),
+                        f64::from(*radius),
+                    );
+                    cairo_stroke(cr);
+                }
+                DrawCmd::Line {
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                    color,
+                    width,
+                } => {
+                    set_rgba(cr, *color);
+                    cairo_set_line_width(cr, f64::from(*width));
+                    cairo_move_to(cr, f64::from(*x1), f64::from(*y1));
+                    cairo_line_to(cr, f64::from(*x2), f64::from(*y2));
+                    cairo_stroke(cr);
+                }
+                DrawCmd::Polyline {
+                    points,
+                    color,
+                    width,
+                } => {
+                    if let Some((first, rest)) = points.split_first() {
+                        set_rgba(cr, *color);
+                        cairo_set_line_width(cr, f64::from(*width));
+                        cairo_move_to(cr, f64::from(first.0), f64::from(first.1));
+                        for &(px, py) in rest {
+                            cairo_line_to(cr, f64::from(px), f64::from(py));
+                        }
+                        cairo_stroke(cr);
+                    }
+                }
+                DrawCmd::FillPolygon { points, color } => {
+                    if let Some((first, rest)) = points.split_first() {
+                        set_rgba(cr, *color);
+                        cairo_move_to(cr, f64::from(first.0), f64::from(first.1));
+                        for &(px, py) in rest {
+                            cairo_line_to(cr, f64::from(px), f64::from(py));
+                        }
+                        cairo_close_path(cr);
+                        cairo_fill(cr);
+                    }
+                }
+                DrawCmd::FillEllipse { x, y, w, h, color } => {
+                    set_rgba(cr, *color);
+                    cairo_save(cr);
+                    cairo_translate(
+                        cr,
+                        f64::from(*x) + f64::from(*w) * 0.5,
+                        f64::from(*y) + f64::from(*h) * 0.5,
+                    );
+                    cairo_scale(cr, f64::from(*w) * 0.5, f64::from(*h) * 0.5);
+                    cairo_arc(cr, 0.0, 0.0, 1.0, 0.0, std::f64::consts::TAU);
+                    cairo_restore(cr);
+                    cairo_fill(cr);
+                }
+                DrawCmd::StrokeEllipse {
+                    x,
+                    y,
+                    w,
+                    h,
+                    color,
+                    width,
+                } => {
+                    set_rgba(cr, *color);
+                    cairo_set_line_width(cr, f64::from(*width));
+                    cairo_save(cr);
+                    cairo_translate(
+                        cr,
+                        f64::from(*x) + f64::from(*w) * 0.5,
+                        f64::from(*y) + f64::from(*h) * 0.5,
+                    );
+                    cairo_scale(cr, f64::from(*w) * 0.5, f64::from(*h) * 0.5);
+                    cairo_arc(cr, 0.0, 0.0, 1.0, 0.0, std::f64::consts::TAU);
+                    cairo_restore(cr);
+                    cairo_stroke(cr);
+                }
+                DrawCmd::Text {
+                    x,
+                    y,
+                    text,
+                    color,
+                    size,
+                    monospace,
+                } => {
+                    set_rgba(cr, *color);
+                    let fam = if *monospace { c"monospace" } else { c"sans-serif" };
+                    cairo_select_font_face(
+                        cr,
+                        fam.as_ptr(),
+                        CAIRO_FONT_SLANT_NORMAL,
+                        CAIRO_FONT_WEIGHT_NORMAL,
+                    );
+                    cairo_set_font_size(cr, f64::from(*size));
+                    // Baseline offset approximates top-left origin cleanly across sans/mono fonts.
+                    cairo_move_to(cr, f64::from(*x), f64::from(*y) + f64::from(*size) * 0.85);
+                    cairo_show_text(cr, cs(text).as_ptr());
+                }
+                DrawCmd::Image {
+                    x,
+                    y,
+                    w,
+                    h,
+                    image,
+                } if image.is_valid() => {
+                    let pb = gdk_pixbuf_new(
+                        COLORSPACE_RGB,
+                        1,
+                        8,
+                        image.w as c_int,
+                        image.h as c_int,
+                    );
+                    if !pb.is_null() {
+                        let dst = gdk_pixbuf_get_pixels(pb);
+                        let stride = gdk_pixbuf_get_rowstride(pb) as usize;
+                        let row = (image.w as usize) * 4;
+                        for r in 0..(image.h as usize) {
+                            std::ptr::copy_nonoverlapping(
+                                image.rgba.as_ptr().add(r * row),
+                                dst.add(r * stride),
+                                row,
+                            );
+                        }
+                        cairo_save(cr);
+                        cairo_translate(cr, f64::from(*x), f64::from(*y));
+                        cairo_scale(
+                            cr,
+                            f64::from(*w) / f64::from(image.w),
+                            f64::from(*h) / f64::from(image.h),
+                        );
+                        gdk_cairo_set_source_pixbuf(cr, pb, 0.0, 0.0);
+                        cairo_paint(cr);
+                        cairo_restore(cr);
+                        g_object_unref(pb);
+                    }
+                }
+                DrawCmd::PushClip { x, y, w, h } => {
+                    cairo_save(cr);
+                    cairo_rectangle(cr, f64::from(*x), f64::from(*y), f64::from(*w), f64::from(*h));
+                    cairo_clip(cr);
+                    clips += 1;
+                }
+                DrawCmd::PopClip => {
+                    if clips > 0 {
+                        cairo_restore(cr);
+                        clips -= 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        while clips > 0 {
+            cairo_restore(cr);
+            clips -= 1;
+        }
+    }
+}
+
+unsafe extern "C" fn h_canvas_draw(_w: P, cr: P, d: P) -> c_int {
+    let id = wid(d);
+    let cmds = CANVAS_CMDS.with(|m| m.borrow().get(&id).cloned());
+    if let Some(cmds) = cmds {
+        unsafe { replay_canvas_cmds(cr, &cmds) };
+    }
+    0
+}
+
+unsafe extern "C" fn h_canvas_press(_w: P, ev: *const EventButton, d: P) -> c_int {
+    let id = wid(d);
+    let ev = unsafe { &*ev };
+    if ev.ty != EV_TYPE_BUTTON_PRESS || suppressed() {
+        return 0;
+    }
+    if let Some(button) = gtk_mouse_button(ev.button) {
+        emit(
+            id,
+            Event::MouseDown {
+                x: ev.x.round() as i32,
+                y: ev.y.round() as i32,
+                button,
+            },
+        );
+    }
+    if ev.button == BUTTON_SECONDARY {
+        if let Some(win) = get(id).and_then(|w| w.win).and_then(get) {
+            let (x, y) = unsafe { client_xy(&win, ev.x_root, ev.y_root) };
+            core::event(id, Event::ContextMenu { x, y });
+        }
+    }
+    0
+}
+
+unsafe extern "C" fn h_canvas_release(_w: P, ev: *const EventButton, d: P) -> c_int {
+    let id = wid(d);
+    let ev = unsafe { &*ev };
+    if suppressed() {
+        return 0;
+    }
+    if let Some(button) = gtk_mouse_button(ev.button) {
+        emit(
+            id,
+            Event::MouseUp {
+                x: ev.x.round() as i32,
+                y: ev.y.round() as i32,
+                button,
+            },
+        );
+    }
+    0
+}
+
+unsafe extern "C" fn h_canvas_motion(_w: P, ev: *const EventMotion, d: P) -> c_int {
+    let id = wid(d);
+    let ev = unsafe { &*ev };
+    if !suppressed() {
+        emit(
+            id,
+            Event::MouseMove {
+                x: ev.x.round() as i32,
+                y: ev.y.round() as i32,
+            },
+        );
+    }
+    0
+}
+
+unsafe fn build_canvas(id: WidgetId, w: &mut W) {
+    unsafe {
+        let da = gtk_drawing_area_new();
+        gtk_widget_set_can_focus(da, 1);
+        gtk_widget_add_events(
+            da,
+            EV_BUTTON_PRESS | EV_BUTTON_RELEASE | EV_POINTER_MOTION | EV_BUTTON_MOTION,
+        );
+        connect(da, b"draw\0", h_canvas_draw as *const (), id);
+        connect(da, b"button-press-event\0", h_canvas_press as *const (), id);
+        connect(
+            da,
+            b"button-release-event\0",
+            h_canvas_release as *const (),
+            id,
+        );
+        connect(
+            da,
+            b"motion-notify-event\0",
+            h_canvas_motion as *const (),
+            id,
+        );
+        focus_hooks(da, id);
+        w.w = da;
+    }
+}
+
+unsafe fn set_canvas(id: WidgetId, w: &W, cmds: &[DrawCmd]) {
+    CANVAS_CMDS.with(|m| m.borrow_mut().insert(id, cmds.to_vec()));
+    unsafe { gtk_widget_queue_draw(w.w) };
+}
+
+// ------------------------------------------------------------------ RichText (GtkTextView + tags)
+
+unsafe fn link_at_point(id: WidgetId, tv: P, wx: f64, wy: f64) -> Option<String> {
+    unsafe {
+        let (mut bx, mut by) = (0, 0);
+        gtk_text_view_window_to_buffer_coords(
+            tv,
+            GTK_TEXT_WINDOW_WIDGET,
+            wx.round() as c_int,
+            wy.round() as c_int,
+            &mut bx,
+            &mut by,
+        );
+        let mut iter = TextIter::new();
+        if gtk_text_view_get_iter_at_location(tv, &mut iter, bx, by) == 0 {
+            return None;
+        }
+        let mut found = None;
+        for_each_gslist(gtk_text_iter_get_tags(&iter), |tag| {
+            if found.is_none() {
+                found = RICH_LINKS
+                    .with(|m| m.borrow().get(&id).and_then(|l| l.get(&(tag as usize)).cloned()));
+            }
+        });
+        found
+    }
+}
+
+unsafe extern "C" fn h_rich_release(tv: P, ev: *const EventButton, d: P) -> c_int {
+    let id = wid(d);
+    let ev = unsafe { &*ev };
+    if ev.button != BUTTON_PRIMARY || suppressed() {
+        return 0;
+    }
+    unsafe {
+        let buf = gtk_text_view_get_buffer(tv);
+        if !buf.is_null() && gtk_text_buffer_get_has_selection(buf) != 0 {
+            return 0; // drag selection, not a link click
+        }
+        if let Some(url) = link_at_point(id, tv, ev.x, ev.y) {
+            emit(id, Event::LinkClicked(url));
+        }
+    }
+    0
+}
+
+unsafe extern "C" fn h_rich_motion(tv: P, ev: *const EventMotion, d: P) -> c_int {
+    let id = wid(d);
+    let ev = unsafe { &*ev };
+    unsafe {
+        let gdk_win = gtk_text_view_get_window(tv, GTK_TEXT_WINDOW_TEXT);
+        if gdk_win.is_null() {
+            return 0;
+        }
+        let is_link = link_at_point(id, tv, ev.x, ev.y).is_some();
+        let disp = gtk_widget_get_display(tv);
+        if !disp.is_null() {
+            let name = if is_link { c"pointer" } else { c"text" };
+            let cur = gdk_cursor_new_from_name(disp, name.as_ptr());
+            gdk_window_set_cursor(gdk_win, cur);
+            if !cur.is_null() {
+                g_object_unref(cur);
+            }
+        }
+    }
+    0
+}
+
+unsafe fn build_rich_text(id: WidgetId, w: &mut W) {
+    unsafe {
+        let tv = gtk_text_view_new();
+        gtk_text_view_set_editable(tv, 0);
+        gtk_text_view_set_cursor_visible(tv, 0);
+        gtk_text_view_set_wrap_mode(tv, WRAP_WORD_CHAR);
+        gtk_text_view_set_left_margin(tv, 8);
+        gtk_text_view_set_right_margin(tv, 8);
+        gtk_text_view_set_top_margin(tv, 6);
+        gtk_text_view_set_bottom_margin(tv, 6);
+        gtk_widget_add_events(tv, EV_POINTER_MOTION | EV_BUTTON_RELEASE);
+        connect(
+            tv,
+            b"button-release-event\0",
+            h_rich_release as *const (),
+            id,
+        );
+        connect(tv, b"motion-notify-event\0", h_rich_motion as *const (), id);
+        ctx_hooks(tv, id);
+        focus_hooks(tv, id);
+        w.w = scrolled(tv);
+        w.inner = tv;
+    }
+}
+
+fn color_hex(c: Color) -> CString {
+    cs(&format!("#{:02x}{:02x}{:02x}", c.r, c.g, c.b))
+}
+
+unsafe fn set_rich_spans(id: WidgetId, w: &W, spans: &[TextSpan]) {
+    RICH_LINKS.with(|m| m.borrow_mut().remove(&id));
+    unsafe {
+        let buf = gtk_text_view_get_buffer(w.inner);
+        gtk_text_buffer_set_text(buf, c"".as_ptr(), 0);
+    }
+    unsafe { append_rich_spans(id, w, spans) };
+}
+
+unsafe fn append_rich_spans(id: WidgetId, w: &W, spans: &[TextSpan]) {
+    unsafe {
+        let buf = gtk_text_view_get_buffer(w.inner);
+        if buf.is_null() {
+            return;
+        }
+        let mut end = TextIter::new();
+        gtk_text_buffer_get_end_iter(buf, &mut end);
+        for span in spans {
+            if span.text.is_empty() {
+                continue;
+            }
+            let start_off = gtk_text_iter_get_offset(&end);
+            let txt = cs(&span.text);
+            gtk_text_buffer_insert(buf, &mut end, txt.as_ptr(), -1);
+            let st = &span.style;
+            let has_style = st.fg.is_some()
+                || st.bg.is_some()
+                || st.bold
+                || st.italic
+                || st.underline
+                || st.strikethrough
+                || st.monospace
+                || (st.scale - 1.0).abs() > 0.01
+                || st.link.is_some();
+            if !has_style {
+                continue;
+            }
+            let tag = gtk_text_buffer_create_tag(buf, std::ptr::null(), std::ptr::null());
+            if tag.is_null() {
+                continue;
+            }
+            let fg = st.fg.or_else(|| {
+                st.link
+                    .is_some()
+                    .then_some(Color::rgb(24, 100, 190))
+            });
+            if let Some(c) = fg {
+                let hex = color_hex(c);
+                g_object_set(tag, c"foreground".as_ptr(), hex.as_ptr(), std::ptr::null::<c_char>());
+            }
+            if let Some(c) = st.bg {
+                let hex = color_hex(c);
+                g_object_set(tag, c"background".as_ptr(), hex.as_ptr(), std::ptr::null::<c_char>());
+            }
+            if st.bold {
+                g_object_set(tag, c"weight".as_ptr(), PANGO_WEIGHT_BOLD, std::ptr::null::<c_char>());
+            }
+            if st.italic {
+                g_object_set(tag, c"style".as_ptr(), PANGO_STYLE_ITALIC, std::ptr::null::<c_char>());
+            }
+            if st.underline || st.link.is_some() {
+                g_object_set(
+                    tag,
+                    c"underline".as_ptr(),
+                    PANGO_UNDERLINE_SINGLE,
+                    std::ptr::null::<c_char>(),
+                );
+            }
+            if st.strikethrough {
+                g_object_set(tag, c"strikethrough".as_ptr(), 1 as c_int, std::ptr::null::<c_char>());
+            }
+            if st.monospace {
+                g_object_set(
+                    tag,
+                    c"family".as_ptr(),
+                    c"monospace".as_ptr(),
+                    std::ptr::null::<c_char>(),
+                );
+            }
+            if (st.scale - 1.0).abs() > 0.01 {
+                g_object_set(
+                    tag,
+                    c"scale".as_ptr(),
+                    f64::from(st.scale),
+                    std::ptr::null::<c_char>(),
+                );
+            }
+            if let Some(url) = &st.link {
+                RICH_LINKS.with(|m| {
+                    m.borrow_mut()
+                        .entry(id)
+                        .or_default()
+                        .insert(tag as usize, url.clone());
+                });
+            }
+            let mut start = TextIter::new();
+            gtk_text_buffer_get_iter_at_offset(buf, &mut start, start_off);
+            gtk_text_buffer_apply_tag(buf, tag, &start, &end);
+        }
+    }
+}
+
+unsafe fn scroll_rich(w: &W, to_end: bool) {
+    unsafe {
+        let buf = gtk_text_view_get_buffer(w.inner);
+        if buf.is_null() {
+            return;
+        }
+        let mut it = TextIter::new();
+        if to_end {
+            gtk_text_buffer_get_end_iter(buf, &mut it);
+        } else {
+            gtk_text_buffer_get_start_iter(buf, &mut it);
+        }
+        gtk_text_view_scroll_to_iter(w.inner, &mut it, 0.0, 0, 0.0, 0.0);
     }
 }
