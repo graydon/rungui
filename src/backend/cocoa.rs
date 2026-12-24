@@ -183,7 +183,8 @@ fn sel_named(name: &str) -> Sel {
 }
 /// Autoreleased NSString from UTF-8 (interior NULs are dropped).
 fn ns(s: &str) -> Id {
-    let c = CString::new(s.replace('\0', "")).unwrap_or_default();
+    let c = CString::new(s)
+        .unwrap_or_else(|_| CString::new(s.replace('\0', "")).unwrap_or_default());
     idm!(cls("NSString"), "stringWithUTF8String:", *const c_char: c.as_ptr())
 }
 fn from_ns(s: Id) -> String {
@@ -243,12 +244,31 @@ struct Entry {
     aux2: Id,
 }
 
+impl Entry {
+    /// The underlying AppKit control view (inner view for scroll/composite wrappers).
+    fn control_view(&self) -> Id {
+        match self.kind {
+            Kind::TextArea | Kind::ListBox | Kind::SpinBox | Kind::Table | Kind::Tree => self.aux,
+            _ => self.obj,
+        }
+    }
+}
+
 /// Model of an NSOutlineView: items are retained NSNumbers holding the core's node id.
 #[derive(Default)]
 struct TreeModel {
     nodes: Vec<TNode>,
     roots: Vec<usize>,
     by_id: HashMap<u64, usize>,
+}
+impl TreeModel {
+    fn node(&self, key: u64) -> Option<&TNode> {
+        self.nodes.get(*self.by_id.get(&key)?)
+    }
+    fn node_mut(&mut self, key: u64) -> Option<&mut TNode> {
+        let idx = *self.by_id.get(&key)?;
+        self.nodes.get_mut(idx)
+    }
 }
 struct TNode {
     text: String,
@@ -380,8 +400,13 @@ extern "C" fn on_timer(_t: Id, _c: Sel, timer: Id) {
 
 fn parse_spin(text: &str, id: WidgetId) -> Option<f64> {
     let v: f64 = text.trim().parse().ok()?;
+    if !v.is_finite() {
+        return None;
+    }
     let (lo, hi, _) = st(|s| s.range.get(&id).copied()).unwrap_or((0.0, 100.0, 1.0));
-    Some(v.clamp(lo.min(hi), hi.max(lo)))
+    let lo = if lo.is_finite() { lo } else { 0.0 };
+    let hi = if hi.is_finite() { hi.max(lo) } else { lo };
+    Some(v.clamp(lo, hi))
 }
 
 fn set_spin(e: &Entry, v: f64) {
@@ -549,7 +574,14 @@ extern "C" fn on_text_changed(_t: Id, _c: Sel, note: Id) {
 extern "C" fn on_do_command(_t: Id, _c: Sel, control: Id, _tv: Id, command: Sel) -> u8 {
     let mut handled = 0;
     guarded(|| {
-        let name = unsafe { CStr::from_ptr(sel_getName(command)) };
+        if command.is_null() {
+            return;
+        }
+        let raw = unsafe { sel_getName(command) };
+        if raw.is_null() {
+            return;
+        }
+        let name = unsafe { CStr::from_ptr(raw) };
         if name.to_bytes() != b"insertNewline:" {
             return;
         }
@@ -679,11 +711,14 @@ extern "C" fn on_tab_selected(_t: Id, _c: Sel, tv: Id, item: Id) {
 }
 
 extern "C" fn tv_rows(_t: Id, _c: Sel, tv: Id) -> isize {
-    let Some((id, e)) = lookup(tv) else { return 0 };
-    st(|s| match e.kind {
-        Kind::Table => s.rows.get(&id).map_or(0, |r| r.len()),
-        _ => s.items.get(&id).map_or(0, |r| r.len()),
-    }) as isize
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some((id, e)) = lookup(tv) else { return 0 };
+        st(|s| match e.kind {
+            Kind::Table => s.rows.get(&id).map_or(0, |r| r.len()),
+            _ => s.items.get(&id).map_or(0, |r| r.len()),
+        }) as isize
+    }))
+    .unwrap_or(0)
 }
 
 fn column_index(col: Id) -> usize {
@@ -691,20 +726,23 @@ fn column_index(col: Id) -> usize {
 }
 
 extern "C" fn tv_value(_t: Id, _c: Sel, tv: Id, col: Id, row: isize) -> Id {
-    let Some((id, e)) = lookup(tv) else {
-        return ns("");
-    };
-    let row = row.max(0) as usize;
-    let text = st(|s| match e.kind {
-        Kind::Table => s
-            .rows
-            .get(&id)
-            .and_then(|r| r.get(row))
-            .and_then(|r| r.get(column_index(col)))
-            .cloned(),
-        _ => s.items.get(&id).and_then(|v| v.get(row)).cloned(),
-    });
-    ns(&text.unwrap_or_default())
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some((id, e)) = lookup(tv) else {
+            return ns("");
+        };
+        let row = row.max(0) as usize;
+        let text = st(|s| match e.kind {
+            Kind::Table => s
+                .rows
+                .get(&id)
+                .and_then(|r| r.get(row))
+                .and_then(|r| r.get(column_index(col)))
+                .cloned(),
+            _ => s.items.get(&id).and_then(|v| v.get(row)).cloned(),
+        });
+        ns(&text.unwrap_or_default())
+    }))
+    .unwrap_or_else(|_| ns(""))
 }
 
 extern "C" fn tv_column_clicked(_t: Id, _c: Sel, tv: Id, col: Id) {
@@ -722,67 +760,63 @@ fn tree_node_of(item: Id) -> u64 {
 }
 
 extern "C" fn ov_count(_t: Id, _c: Sel, ov: Id, item: Id) -> isize {
-    let Some((id, _)) = lookup(ov) else { return 0 };
-    let key = (!item.is_null()).then(|| tree_node_of(item));
-    st(|s| {
-        let Some(m) = s.trees.get(&id) else { return 0 };
-        match key {
-            None => m.roots.len(),
-            Some(k) => m
-                .by_id
-                .get(&k)
-                .and_then(|i| m.nodes.get(*i))
-                .map_or(0, |n| n.children.len()),
-        }
-    }) as isize
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some((id, _)) = lookup(ov) else { return 0 };
+        let key = (!item.is_null()).then(|| tree_node_of(item));
+        st(|s| {
+            let Some(m) = s.trees.get(&id) else { return 0 };
+            match key {
+                None => m.roots.len(),
+                Some(k) => m.node(k).map_or(0, |n| n.children.len()),
+            }
+        }) as isize
+    }))
+    .unwrap_or(0)
 }
 
 extern "C" fn ov_child(_t: Id, _c: Sel, ov: Id, index: isize, item: Id) -> Id {
-    let Some((id, _)) = lookup(ov) else {
-        return NIL;
-    };
-    let key = (!item.is_null()).then(|| tree_node_of(item));
-    st(|s| {
-        let m = s.trees.get(&id)?;
-        let list = match key {
-            None => &m.roots,
-            Some(k) => &m.nodes.get(*m.by_id.get(&k)?)?.children,
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some((id, _)) = lookup(ov) else {
+            return NIL;
         };
-        Some(m.nodes.get(*list.get(index.max(0) as usize)?)?.obj)
-    })
+        let key = (!item.is_null()).then(|| tree_node_of(item));
+        st(|s| {
+            let m = s.trees.get(&id)?;
+            let list = match key {
+                None => &m.roots,
+                Some(k) => &m.node(k)?.children,
+            };
+            Some(m.nodes.get(*list.get(index.max(0) as usize)?)?.obj)
+        })
+        .unwrap_or(NIL)
+    }))
     .unwrap_or(NIL)
 }
 
 extern "C" fn ov_expandable(_t: Id, _c: Sel, ov: Id, item: Id) -> u8 {
-    let Some((id, _)) = lookup(ov) else { return 0 };
-    let k = tree_node_of(item);
-    st(|s| {
-        s.trees
-            .get(&id)
-            .and_then(|m| {
-                m.by_id
-                    .get(&k)
-                    .and_then(|i| m.nodes.get(*i))
-                    .map(|n| n.has_children)
-            })
-            .unwrap_or(false)
-    }) as u8
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some((id, _)) = lookup(ov) else { return 0 };
+        let k = tree_node_of(item);
+        st(|s| {
+            s.trees
+                .get(&id)
+                .and_then(|m| m.node(k))
+                .is_some_and(|n| n.has_children)
+        }) as u8
+    }))
+    .unwrap_or(0)
 }
 
 extern "C" fn ov_value(_t: Id, _c: Sel, ov: Id, _col: Id, item: Id) -> Id {
-    let Some((id, _)) = lookup(ov) else {
-        return ns("");
-    };
-    let k = tree_node_of(item);
-    let t = st(|s| {
-        s.trees.get(&id).and_then(|m| {
-            m.by_id
-                .get(&k)
-                .and_then(|i| m.nodes.get(*i))
-                .map(|n| n.text.clone())
-        })
-    });
-    ns(&t.unwrap_or_default())
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some((id, _)) = lookup(ov) else {
+            return ns("");
+        };
+        let k = tree_node_of(item);
+        let t = st(|s| s.trees.get(&id).and_then(|m| m.node(k)).map(|n| n.text.clone()));
+        ns(&t.unwrap_or_default())
+    }))
+    .unwrap_or_else(|_| ns(""))
 }
 
 fn ov_expansion(note: Id, open: bool) {
@@ -800,10 +834,8 @@ fn ov_expansion(note: Id, open: bool) {
         // inside AppKit's expansion bookkeeping.
         core::post(move || core::event(id, Event::TreeExpanded(node, open)));
         st(|s| {
-            if let Some(m) = s.trees.get_mut(&id) {
-                if let Some(n) = m.by_id.get(&node).copied().and_then(|i| m.nodes.get_mut(i)) {
-                    n.expanded = open;
-                }
+            if let Some(n) = s.trees.get_mut(&id).and_then(|m| m.node_mut(node)) {
+                n.expanded = open;
             }
         });
     });
@@ -842,13 +874,13 @@ extern "C" fn app_send_event(this: Id, cmd: Sel, ev: Id) {
         }
     }
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        if ev.is_null() {
+        if ev.is_null() || quiet() {
             return;
         }
         let ty = send!(usize, ev, "type");
         let flags = send!(usize, ev, "modifierFlags");
-        // 10 = NSKeyDown: Escape without command, control or option goes to the window's `on_cancel`
-        if ty == 10 && flags & ((1 << 18) | (1 << 19) | (1 << 20)) == 0 {
+        // Escape without command, control or option goes to the window's `on_cancel`
+        if ty == NSEVENT_KEY_DOWN && flags & MOD_NON_SHIFT == 0 {
             let chars = from_ns(idm!(ev, "charactersIgnoringModifiers"));
             if chars == "\u{1b}" {
                 if let Some((wid, _)) = lookup(idm!(ev, "window")) {
@@ -857,8 +889,8 @@ extern "C" fn app_send_event(this: Id, cmd: Sel, ev: Id) {
             }
             return;
         }
-        // 3 = NSRightMouseDown; control-click is the Mac way to right click.
-        if !(ty == 3 || (ty == 1 && flags & (1 << 18) != 0)) {
+        // NSRightMouseDown; control-click is the Mac way to right click.
+        if !(ty == NSEVENT_RIGHT_MOUSE_DOWN || (ty == NSEVENT_LEFT_MOUSE_DOWN && flags & MOD_CONTROL != 0)) {
             return;
         }
         let win = idm!(ev, "window");
@@ -968,10 +1000,10 @@ extern "C" fn sash_key_down(this: Id, _c: Sel, ev: Id) {
         }
         let flags = send!(usize, ev, "modifierFlags");
         // Control, Option, Command: not ours
-        if flags & ((1 << 18) | (1 << 19) | (1 << 20)) != 0 {
+        if flags & MOD_NON_SHIFT != 0 {
             return None;
         }
-        let big = flags & (1 << 17) != 0;
+        let big = flags & MOD_SHIFT != 0;
         let chars = from_ns(idm!(ev, "charactersIgnoringModifiers"));
         // NSUp/Down/Left/RightArrowFunctionKey, NSHomeFunctionKey, NSEndFunctionKey
         let (prev, next) = match sash_axis(id) {
@@ -1292,8 +1324,61 @@ const STEPPER_WIDTH: f64 = 19.0;
 const ALERT_FIRST_BUTTON: isize = 1000;
 
 const MOD_SHIFT: usize = 1 << 17;
+const MOD_CONTROL: usize = 1 << 18;
 const MOD_OPTION: usize = 1 << 19;
 const MOD_COMMAND: usize = 1 << 20;
+const MOD_NON_SHIFT: usize = MOD_CONTROL | MOD_OPTION | MOD_COMMAND;
+
+const NSEVENT_LEFT_MOUSE_DOWN: usize = 1;
+const NSEVENT_RIGHT_MOUSE_DOWN: usize = 3;
+const NSEVENT_KEY_DOWN: usize = 10;
+const NSEVENT_APP_DEFINED: usize = 15;
+
+/// Post a dummy `NSApplicationDefined` event so AppKit wakes up and notices `stop:` / `stopModal`.
+fn post_wakeup_event(app: Id) {
+    let ev = idm!(
+        cls("NSEvent"),
+        "otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:",
+        usize: NSEVENT_APP_DEFINED,
+        NSPoint: NSPoint::default(),
+        usize: 0,
+        f64: 0.0,
+        isize: 0,
+        Id: NIL,
+        i16: 0,
+        isize: 0,
+        isize: 0
+    );
+    if !ev.is_null() {
+        vm!(app, "postEvent:atStart:", Id: ev, u8: 1);
+    }
+}
+
+#[cfg(rungui_gnustep)]
+fn gnustep_pump_once(app: Id, allow: impl Fn(Id) -> bool) {
+    let pool = alloc_init("NSAutoreleasePool");
+    let until = idm!(cls("NSDate"), "dateWithTimeIntervalSinceNow:", f64: 0.1);
+    let ev = idm!(app, "nextEventMatchingMask:untilDate:inMode:dequeue:", usize: usize::MAX, Id: until, Id: ns(MODE_DEFAULT), u8: 1);
+    if !ev.is_null() {
+        if allow(ev) {
+            vm!(app, "sendEvent:", Id: ev);
+        }
+        vm!(app, "updateWindows");
+    }
+    release(pool);
+}
+
+/// Select a single row of an `NSTableView`/`NSOutlineView` and scroll it into view, or clear.
+fn select_table_row(tv: Id, row: Option<usize>) {
+    match row {
+        Some(r) => {
+            let set = idm!(cls("NSIndexSet"), "indexSetWithIndex:", usize: r);
+            vm!(tv, "selectRowIndexes:byExtendingSelection:", Id: set, u8: 0);
+            vm!(tv, "scrollRowToVisible:", isize: r as isize);
+        }
+        None => vm!(tv, "deselectAll:", Id: NIL),
+    }
+}
 
 fn key_equivalent(a: &Accel) -> Option<(String, usize)> {
     let mut mask = 0;
@@ -1322,11 +1407,9 @@ fn key_equivalent(a: &Accel) -> Option<(String, usize)> {
         "END" => fk(0xF72B)?,
         "PAGEUP" => fk(0xF72C)?,
         "PAGEDOWN" => fk(0xF72D)?,
-        k if k.len() > 1
-            && k.starts_with('F')
-            && k[1..].parse::<u32>().is_ok_and(|n| (1..=12).contains(&n)) =>
-        {
-            fk(0xF704 + k[1..].parse::<u32>().ok()? - 1)?
+        k if k.len() > 1 && k.starts_with('F') => {
+            let n = k[1..].parse::<u32>().ok().filter(|n| (1..=12).contains(n))?;
+            fk(0xF704 + n - 1)?
         }
         // GNUstep matches the shifted character (`G`); AppKit takes `g` plus the Shift mask.
         #[cfg(rungui_gnustep)]
@@ -1349,7 +1432,7 @@ fn new_item(title: &str, action: Sel, key: &str) -> Id {
 
 /// Standard application menu (Quit) as a menu bar item.
 fn app_menu_item(target: Id, name: &str) -> Id {
-    let item = idm!(idm!(cls("NSMenuItem"), "alloc"), "init");
+    let item = alloc_init("NSMenuItem");
     vm!(item, "setTitle:", Id: ns(name));
     let menu = new_menu(name);
     let q = new_item(&format!("Quit {name}"), sel!("runguiQuit:"), "q");
@@ -1363,7 +1446,7 @@ fn app_menu_item(target: Id, name: &str) -> Id {
 
 /// Standard Edit menu: first-responder (nil target) actions make copy/paste work in text fields.
 fn edit_menu_item() -> Id {
-    let item = idm!(idm!(cls("NSMenuItem"), "alloc"), "init");
+    let item = alloc_init("NSMenuItem");
     let menu = new_menu("Edit");
     for (title, action, key, mask) in [
         ("Undo", "undo:", "z", MOD_COMMAND),
@@ -1374,15 +1457,16 @@ fn edit_menu_item() -> Id {
         ("Paste", "paste:", "v", MOD_COMMAND),
         ("Select All", "selectAll:", "a", MOD_COMMAND),
     ] {
-        let it = if title.is_empty() {
-            idm!(cls("NSMenuItem"), "separatorItem")
+        if title.is_empty() {
+            let it = idm!(cls("NSMenuItem"), "separatorItem");
+            vm!(menu, "addItem:", Id: it);
         } else {
             let it = new_item(title, sel_named(action), key);
             vm!(it, "setKeyEquivalentModifierMask:", usize: mask);
             vm!(it, "setEnabled:", u8: 1);
-            it
-        };
-        vm!(menu, "addItem:", Id: it);
+            vm!(menu, "addItem:", Id: it);
+            release(it);
+        }
     }
     vm!(item, "setSubmenu:", Id: menu);
     release(menu);
@@ -1483,6 +1567,7 @@ impl Backend for Cocoa {
         }
         let (bar, _) = new_menubar(target, app_name, true);
         vm!(app, "setMainMenu:", Id: bar);
+        release(bar);
         #[cfg(rungui_gnustep)]
         vm!(app, "setDelegate:", Id: target);
         TARGET.store(target, Ordering::SeqCst);
@@ -1510,14 +1595,7 @@ impl Backend for Cocoa {
             QUIT.store(false, Ordering::SeqCst);
             vm!(app, "finishLaunching");
             while !QUIT.load(Ordering::SeqCst) {
-                let pool = alloc_init("NSAutoreleasePool");
-                let until = idm!(cls("NSDate"), "dateWithTimeIntervalSinceNow:", f64: 0.1);
-                let ev = idm!(app, "nextEventMatchingMask:untilDate:inMode:dequeue:", usize: usize::MAX, Id: until, Id: ns(MODE_DEFAULT), u8: 1);
-                if !ev.is_null() {
-                    vm!(app, "sendEvent:", Id: ev);
-                    vm!(app, "updateWindows");
-                }
-                release(pool);
+                gnustep_pump_once(app, |_| true);
             }
         }
     }
@@ -1542,22 +1620,7 @@ impl Backend for Cocoa {
         }
         vm!(app, "stop:", Id: NIL);
         // `stop:` is only noticed after an event: post a dummy application-defined one.
-        let ev = idm!(
-            cls("NSEvent"),
-            "otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:",
-            usize: 15,
-            NSPoint: NSPoint::default(),
-            usize: 0,
-            f64: 0.0,
-            isize: 0,
-            Id: NIL,
-            i16: 0,
-            isize: 0,
-            isize: 0
-        );
-        if !ev.is_null() {
-            vm!(app, "postEvent:atStart:", Id: ev, u8: 1);
-        }
+        post_wakeup_event(app);
     }
 
     fn wake() {
@@ -1582,6 +1645,7 @@ impl Backend for Cocoa {
     }
 
     fn timer_start(token: u64, millis: u32, repeat: bool) -> Result<()> {
+        Self::timer_stop(token);
         let target = st(|s| s.target);
         let t = idm!(
             cls("NSTimer"),
@@ -2015,7 +2079,12 @@ impl Backend for Cocoa {
         }
         let path_of = |url: Id| from_ns(idm!(url, "path"));
         if save {
-            return vec![path_of(idm!(panel, "URL"))];
+            let url = idm!(panel, "URL");
+            return if url.is_null() {
+                vec![]
+            } else {
+                vec![path_of(url)]
+            };
         }
         let urls = idm!(panel, "URLs");
         let n = send!(usize, urls, "count");
@@ -2081,28 +2150,22 @@ impl Backend for Cocoa {
             if matches!(e.kind, Kind::Window | Kind::Page) {
                 continue;
             }
-            let target = match e.kind {
-                Kind::TextArea | Kind::ListBox | Kind::SpinBox | Kind::Table | Kind::Tree => e.aux,
-                _ => e.obj,
-            };
+            let target = e.control_view();
             if !is_view_kind(e.kind) && !matches!(e.kind, Kind::MenuItem | Kind::CheckMenuItem) {
                 continue;
             }
-            if let Some(l) = &node.name {
-                if responds(target, "setAccessibilityLabel:") {
-                    vm!(target, "setAccessibilityLabel:", Id: ns(l));
-                }
+            if responds(target, "setAccessibilityLabel:") {
+                let l = node.name.as_deref().unwrap_or("");
+                vm!(target, "setAccessibilityLabel:", Id: ns(l));
             }
-            if let Some(d) = &node.description {
-                if responds(target, "setAccessibilityHelp:") {
-                    vm!(target, "setAccessibilityHelp:", Id: ns(d));
-                }
+            if responds(target, "setAccessibilityHelp:") {
+                let d = node.description.as_deref().unwrap_or("");
+                vm!(target, "setAccessibilityHelp:", Id: ns(d));
             }
         }
     }
 }
 
-/// Release the page view `create` or `destroy` kept alive for tab view `tv` (GNUstep only).
 /// `Backend::run_modal`: centre the window over `parent`, then run a modal loop until it is hidden
 /// or destroyed (`stop_modal`) or the application quits.
 fn run_modal_impl(window: WidgetId, parent: Option<WidgetId>) {
@@ -2126,19 +2189,12 @@ fn run_modal_impl(window: WidgetId, parent: Option<WidgetId>) {
         && ent(window).is_some_and(|e| bm!(e.obj, "isVisible"))
         && st(|s| s.modal.contains(&window))
     {
-        let pool = alloc_init("NSAutoreleasePool");
-        let until = idm!(cls("NSDate"), "dateWithTimeIntervalSinceNow:", f64: 0.1);
-        let ev = idm!(app, "nextEventMatchingMask:untilDate:inMode:dequeue:", usize: usize::MAX, Id: until, Id: ns(MODE_DEFAULT), u8: 1);
-        if !ev.is_null() {
+        gnustep_pump_once(app, |ev| {
             let ty = send!(usize, ev, "type");
-            let blocked = matches!(ty, 1..=4 | 6 | 7 | 10 | 11 | 22)
+            let blocked = matches!(ty, 1..=4 | 6..=8 | 10..=12 | 22 | 25..=27)
                 && lookup(idm!(ev, "window")).is_some_and(|(w, _)| w != window);
-            if !blocked {
-                vm!(app, "sendEvent:", Id: ev);
-            }
-            vm!(app, "updateWindows");
-        }
-        release(pool);
+            !blocked
+        });
     }
     st(|s| s.modal.retain(|w| *w != window));
 }
@@ -2155,28 +2211,13 @@ fn stop_modal(window: WidgetId) {
     #[cfg(not(rungui_gnustep))]
     if running.0 {
         vm!(running.1, "stopModal");
-        // `stopModal` is only noticed after an event: post a dummy application-defined one
-        let ev = idm!(
-            cls("NSEvent"),
-            "otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:",
-            usize: 15,
-            NSPoint: NSPoint::default(),
-            usize: 0,
-            f64: 0.0,
-            isize: 0,
-            Id: NIL,
-            i16: 0,
-            isize: 0,
-            isize: 0
-        );
-        if !ev.is_null() {
-            vm!(running.1, "postEvent:atStart:", Id: ev, u8: 1);
-        }
+        post_wakeup_event(running.1);
     }
     #[cfg(rungui_gnustep)]
     let _ = running;
 }
 
+/// Release the page view `create` or `destroy` kept alive for tab view `tv` (GNUstep only).
 fn release_stale_page_view(tv: Id) {
     if let Some(v) = st(|s| s.stale_page_views.remove(&(tv as usize))) {
         release(v);
@@ -2222,17 +2263,11 @@ fn set_text(id: WidgetId, e: &Entry, t: &str) {
             if t.trim().eq_ignore_ascii_case("edit") {
                 let bar = idm!(e.aux, "menu");
                 let edit = st(|s| {
-                    let w = s
-                        .menubars
-                        .iter()
-                        .find(|(_, m)| **m == bar)
-                        .map(|(w, _)| *w)?;
                     let mb = s
                         .ents
                         .iter()
                         .find(|(_, x)| x.kind == Kind::MenuBar && x.obj == bar)
                         .map(|(i, _)| *i)?;
-                    let _ = w;
                     s.std_edit.remove(&mb)
                 });
                 if let Some(it) = edit.filter(|p| !p.is_null()) {
@@ -2489,7 +2524,17 @@ fn set_image(id: WidgetId, e: &Entry, img: Option<&ImageData>) {
         release(rep);
         return;
     }
-    unsafe { std::ptr::copy_nonoverlapping(img.rgba.as_ptr(), data, img.rgba.len()) };
+    let row_bytes = (img.w as usize) * 4;
+    let stride = send!(isize, rep, "bytesPerRow").max(row_bytes as isize) as usize;
+    unsafe {
+        for y in 0..(img.h as usize) {
+            std::ptr::copy_nonoverlapping(
+                img.rgba.as_ptr().add(y * row_bytes),
+                data.add(y * stride),
+                row_bytes,
+            );
+        }
+    }
     let image = idm!(
         idm!(cls("NSImage"), "alloc"),
         "initWithSize:",
@@ -2502,7 +2547,27 @@ fn set_image(id: WidgetId, e: &Entry, img: Option<&ImageData>) {
     st(|s| s.imgsz.insert(id, Size::new(img.w as i32, img.h as i32)));
 }
 
+fn ns_text_alignment(align: ColumnAlign) -> isize {
+    // On Apple Silicon macOS (arm64, TARGET_ABI_USES_IOS_VALUES == 1), AppKit swaps
+    // NSTextAlignmentCenter (1) and NSTextAlignmentRight (2) relative to x86_64 macOS & GNUstep.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    match align {
+        ColumnAlign::Left => 0,
+        ColumnAlign::Center => 1,
+        ColumnAlign::Right => 2,
+    }
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    match align {
+        ColumnAlign::Left => 0,
+        ColumnAlign::Right => 1,
+        ColumnAlign::Center => 2,
+    }
+}
+
 fn set_columns(e: &Entry, cols: &[Column]) {
+    if e.kind != Kind::Table {
+        return;
+    }
     let tv = e.aux;
     let existing = idm!(tv, "tableColumns");
     let n = send!(usize, existing, "count");
@@ -2522,12 +2587,7 @@ fn set_columns(e: &Entry, cols: &[Column]) {
         let cell = idm!(col, "dataCell");
         if !cell.is_null() {
             vm!(cell, "setEditable:", u8: 0);
-            let align = match c.align {
-                ColumnAlign::Left => 0usize,
-                ColumnAlign::Right => 1,
-                ColumnAlign::Center => 2,
-            };
-            vm!(cell, "setAlignment:", usize: align);
+            vm!(cell, "setAlignment:", isize: ns_text_alignment(c.align));
         }
         vm!(tv, "addTableColumn:", Id: col);
         release(col);
@@ -2535,6 +2595,9 @@ fn set_columns(e: &Entry, cols: &[Column]) {
 }
 
 fn set_sort_indicator(e: &Entry, si: Option<(usize, bool)>) {
+    if e.kind != Kind::Table {
+        return;
+    }
     let tv = e.aux;
     // GNUstep declares this method but only logs "not implemented".
     if cfg!(rungui_gnustep) || !responds(tv, "setIndicatorImage:inTableColumn:") {
@@ -2555,6 +2618,9 @@ fn set_sort_indicator(e: &Entry, si: Option<(usize, bool)>) {
 }
 
 fn set_tree_rows(id: WidgetId, e: &Entry, rows: &[TreeRow]) {
+    if e.kind != Kind::Tree {
+        return;
+    }
     let mut m = TreeModel::default();
     let mut stack: Vec<usize> = vec![]; // node index per depth
     for r in rows {
@@ -3019,10 +3085,13 @@ fn prop_range(id: WidgetId, e: &Entry, min: f64, max: f64, step: f64) {
 fn prop_selected(e: &Entry, sel: Option<usize>) {
     match e.kind {
         Kind::ComboBox => {
-            vm!(e.obj, "selectItemAtIndex:", isize: sel.map_or(-1, |i| i as isize))
+            let n = send!(isize, e.obj, "numberOfItems").max(0) as usize;
+            let idx = sel.filter(|i| *i < n).map_or(-1, |i| i as isize);
+            vm!(e.obj, "selectItemAtIndex:", isize: idx);
         }
         Kind::Tabs => {
-            if let Some(i) = sel {
+            let n = send!(isize, e.obj, "numberOfTabViewItems").max(0) as usize;
+            if let Some(i) = sel.filter(|i| *i < n) {
                 vm!(e.obj, "selectTabViewItemAtIndex:", isize: i as isize);
             }
         }
@@ -3031,14 +3100,8 @@ fn prop_selected(e: &Entry, sel: Option<usize>) {
             // AppKit for a row its view does not (yet) have; the core re-sends the
             // selection together with the columns
             if send!(isize, e.aux, "numberOfColumns") > 0 {
-                match sel {
-                    Some(i) if (i as isize) < send!(isize, e.aux, "numberOfRows") => {
-                        let set = idm!(cls("NSIndexSet"), "indexSetWithIndex:", usize: i);
-                        vm!(e.aux, "selectRowIndexes:byExtendingSelection:", Id: set, u8: 0);
-                        vm!(e.aux, "scrollRowToVisible:", isize: i as isize);
-                    }
-                    _ => vm!(e.aux, "deselectAll:", Id: NIL),
-                }
+                let n = send!(isize, e.aux, "numberOfRows").max(0) as usize;
+                select_table_row(e.aux, sel.filter(|i| *i < n));
             }
         }
         _ => {}
@@ -3068,11 +3131,11 @@ fn prop_selection(e: &Entry, rows: &[usize]) {
     if send!(isize, e.aux, "numberOfColumns") <= 0 {
         return;
     }
-    let n = send!(isize, e.aux, "numberOfRows");
+    let n = send!(isize, e.aux, "numberOfRows").max(0) as usize;
     let set = alloc_init("NSMutableIndexSet");
     autorelease(set);
-    for i in rows.iter().filter(|i| (**i as isize) < n) {
-        vm!(set, "addIndex:", usize: *i);
+    for &i in rows.iter().filter(|i| **i < n) {
+        vm!(set, "addIndex:", usize: i);
     }
     if send!(usize, set, "count") == 0 {
         vm!(e.aux, "deselectAll:", Id: NIL);
@@ -3133,12 +3196,18 @@ fn prop_resizable(id: WidgetId, e: &Entry, r: bool) {
 
 /// `Prop::Rows`.
 fn prop_rows(id: WidgetId, e: &Entry, rows: &[Vec<String>]) {
+    if e.kind != Kind::Table {
+        return;
+    }
     st(|s| s.rows.insert(id, rows.to_vec()));
     vm!(e.aux, "reloadData");
 }
 
 /// `Prop::Cell`: change the stored text and redraw (no copy of the other rows).
 fn prop_cell(id: WidgetId, e: &Entry, row: usize, col: usize, text: &str) {
+    if e.kind != Kind::Table {
+        return;
+    }
     let done = st(|s| {
         let cell = s.rows.get_mut(&id)?.get_mut(row)?.get_mut(col)?;
         *cell = text.to_string();
@@ -3151,23 +3220,15 @@ fn prop_cell(id: WidgetId, e: &Entry, row: usize, col: usize, text: &str) {
 
 /// `Prop::TreeSelected`.
 fn prop_tree_selected(id: WidgetId, e: &Entry, n: Option<u64>) {
-    let row = n.and_then(|n| {
-        let item = st(|s| {
-            s.trees
-                .get(&id)
-                .and_then(|m| m.by_id.get(&n).and_then(|i| m.nodes.get(*i)).map(|n| n.obj))
-        })?;
-        let r = send!(isize, e.aux, "rowForItem:", Id: item);
-        (r >= 0).then_some(r)
-    });
-    match row {
-        Some(r) => {
-            let set = idm!(cls("NSIndexSet"), "indexSetWithIndex:", usize: r as usize);
-            vm!(e.aux, "selectRowIndexes:byExtendingSelection:", Id: set, u8: 0);
-            vm!(e.aux, "scrollRowToVisible:", isize: r);
-        }
-        None => vm!(e.aux, "deselectAll:", Id: NIL),
+    if e.kind != Kind::Tree {
+        return;
     }
+    let row = n.and_then(|n| {
+        let item = st(|s| s.trees.get(&id).and_then(|m| m.node(n)).map(|n| n.obj))?;
+        let r = send!(isize, e.aux, "rowForItem:", Id: item);
+        (r >= 0).then_some(r as usize)
+    });
+    select_table_row(e.aux, row);
 }
 
 /// `Prop::Orientation`.
@@ -3220,12 +3281,10 @@ fn prop_min_size(id: WidgetId, e: &Entry, sz: Size) {
 
 /// `Prop::Focus`.
 fn prop_focus(e: &Entry) {
-    let target = match e.kind {
-        Kind::TextArea | Kind::ListBox | Kind::SpinBox | Kind::Table | Kind::Tree => e.aux,
-        Kind::Window => return,
-        k if is_view_kind(k) => e.obj,
-        _ => return,
-    };
+    if e.kind == Kind::Window || !is_view_kind(e.kind) {
+        return;
+    }
+    let target = e.control_view();
     let w = idm!(target, "window");
     if !w.is_null() {
         vm!(w, "makeFirstResponder:", Id: target);
