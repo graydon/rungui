@@ -271,6 +271,10 @@ impl TreeData {
         match parent {
             Some(p) => {
                 if let Some(n) = self.nodes.get_mut(&p) {
+                    if new_kids.is_empty() {
+                        n.has_children = false;
+                        n.expanded = false;
+                    }
                     n.children = new_kids;
                 }
             }

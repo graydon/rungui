@@ -141,7 +141,7 @@ pub const WRAP_NONE: c_int = 0;
 pub const WRAP_WORD_CHAR: c_int = 3;
 
 pub const G_TYPE_STRING: c_ulong = 16 << 2;
-pub const G_TYPE_UINT64: c_ulong = 10 << 2;
+pub const G_TYPE_UINT64: c_ulong = 11 << 2;
 pub const G_TYPE_OBJECT: c_ulong = 20 << 2;
 
 pub const TREE_MODEL_ITERS_PERSIST: c_int = 1;
@@ -534,6 +534,7 @@ unsafe extern "C" {
     pub fn gtk_tree_path_get_indices(p: P) -> *mut c_int;
     pub fn gtk_tree_path_get_depth(p: P) -> c_int;
     pub fn gtk_tree_path_copy(p: P) -> P;
+    pub fn gtk_tree_path_up(p: P) -> c_int;
     pub fn gtk_tree_path_free(p: P);
 
     // ---- popup menus / misc

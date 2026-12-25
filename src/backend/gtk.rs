@@ -2457,7 +2457,18 @@ unsafe fn set_tree_selected(w: &W, node: &Option<u64>) {
                 if st.1.is_null() {
                     gtk_tree_selection_unselect_all(selw);
                 } else {
-                    gtk_tree_view_expand_to_path(w.inner, st.1);
+                    // Expand only ancestors of `st.1`, never `st.1` itself: `expand_to_path(st.1)`
+                    // expands the selected row too, which would silently open a collapsed lazy
+                    // node and reveal its blank placeholder while signals are suppressed.
+                    if gtk_tree_path_get_depth(st.1) > 1 {
+                        let parent = gtk_tree_path_copy(st.1);
+                        if !parent.is_null() {
+                            if gtk_tree_path_up(parent) != 0 {
+                                gtk_tree_view_expand_to_path(w.inner, parent);
+                            }
+                            gtk_tree_path_free(parent);
+                        }
+                    }
                     gtk_tree_selection_select_path(selw, st.1);
                     gtk_tree_view_scroll_to_cell(w.inner, st.1, NULL, 0, 0.0, 0.0);
                     gtk_tree_path_free(st.1);
