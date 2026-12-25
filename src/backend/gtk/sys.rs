@@ -412,6 +412,10 @@ unsafe extern "C" {
     pub fn gtk_scrolled_window_new(h: P, v: P) -> P;
     pub fn gtk_scrolled_window_set_shadow_type(s: P, t: c_int);
     pub fn gtk_scrolled_window_set_policy(s: P, h: c_int, v: c_int);
+    pub fn gtk_scrolled_window_get_hadjustment(s: P) -> P;
+    pub fn gtk_scrolled_window_get_vadjustment(s: P) -> P;
+    pub fn gtk_adjustment_get_value(a: P) -> c_double;
+    pub fn gtk_adjustment_set_value(a: P, v: c_double);
     pub fn gtk_text_view_new() -> P;
     pub fn gtk_text_view_get_buffer(t: P) -> P;
     pub fn gtk_text_view_set_editable(t: P, v: c_int);
@@ -482,6 +486,8 @@ unsafe extern "C" {
     pub fn gtk_tree_view_expand_row(tv: P, path: P, all: c_int) -> c_int;
     pub fn gtk_tree_view_expand_to_path(tv: P, path: P);
     pub fn gtk_tree_view_scroll_to_cell(tv: P, path: P, col: P, use_align: c_int, ra: f32, ca: f32);
+    pub fn gtk_tree_view_get_visible_range(tv: P, start: *mut P, end: *mut P) -> c_int;
+    pub fn gtk_tree_path_compare(a: P, b: P) -> c_int;
     pub fn gtk_tree_selection_set_mode(s: P, m: c_int);
     pub fn gtk_tree_selection_get_selected(s: P, model: *mut P, it: *mut TreeIter) -> c_int;
     pub fn gtk_tree_selection_select_path(s: P, path: P);

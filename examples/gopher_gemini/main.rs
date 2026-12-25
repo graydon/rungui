@@ -9,7 +9,7 @@ mod proto;
 
 use proto::{
     DocKind, PageData, fetch_page, is_expandable_link, is_external_url, open_bytes_externally,
-    render_page, spawn_external,
+    percent_encode_query, render_page, spawn_external,
 };
 use rungui::*;
 use std::cell::RefCell;
@@ -110,6 +110,9 @@ impl BrowserState {
             ("Start Capsule", "about:home"),
             ("Gemtext Showcase", "gemini://capsule.local/gemtext.gmi"),
             ("Local Gopher Hole", "gopher://capsule.local/1/"),
+            ("Gemini Protocol", "gemini://geminiprotocol.net/"),
+            ("Geminispace Search", "gemini://geminispace.info/"),
+            ("Antenna Aggregator", "gemini://warmedal.se/~antenna/"),
             ("Floodgap Gopher", "gopher://gopher.floodgap.com/1/"),
         ];
         for (label, url) in presets {
@@ -785,8 +788,20 @@ fn main() {
                 trimmed.to_string()
             };
 
-            st.borrow_mut().navigate_active(&target, push_history);
-            sync(true);
+            let page = st.borrow_mut().navigate_active(&target, push_history);
+            // Handle Gemini status 10/11 (server input prompt) seamlessly via Prompt dialog.
+            if let Some((prompt_msg, sensitive)) = page.input_prompt {
+                if let Some(ans) = Prompt::new("Gemini Input")
+                    .message(&prompt_msg)
+                    .password(sensitive)
+                    .run(Some(win))
+                {
+                    let base = target.split('?').next().unwrap_or(&target);
+                    let next_url = format!("{base}?{}", percent_encode_query(&ans));
+                    st.borrow_mut().navigate_active(&next_url, push_history);
+                }
+            }
+            sync(false);
             tabs.set_selected(0);
         })
     };
@@ -821,7 +836,7 @@ fn main() {
                 }
             };
             if changed {
-                sync(true);
+                sync(false);
             }
         })
     };
@@ -841,7 +856,7 @@ fn main() {
                 }
             };
             if changed {
-                sync(true);
+                sync(false);
             }
         })
     };
@@ -984,8 +999,16 @@ fn main() {
                 };
                 sync(changed);
             } else {
-                st.borrow_mut().active_session_id = entry.session_id;
+                let switched = {
+                    let mut s = st.borrow_mut();
+                    let diff = s.active_session_id != entry.session_id;
+                    s.active_session_id = entry.session_id;
+                    diff
+                };
                 go(&entry.url, true);
+                if switched {
+                    sync(true);
+                }
             }
         });
     }
@@ -1108,14 +1131,33 @@ mod tests {
     }
 
     #[test]
+    fn parses_gemini_authority_response_and_query_encoding() {
+        assert_eq!(
+            parse_gemini_authority("gemini://geminiprotocol.net/docs/"),
+            Some(("geminiprotocol.net".into(), 1965))
+        );
+        assert_eq!(
+            parse_gemini_authority("gemini://example.org:1966/test"),
+            Some(("example.org".into(), 1966))
+        );
+        let (code, meta, body) =
+            parse_gemini_response("gemini://x/", b"20 text/gemini; charset=utf-8\r\n# Hi\n")
+                .expect("parse gemini response");
+        assert_eq!(code, 20);
+        assert_eq!(meta, "text/gemini; charset=utf-8");
+        assert_eq!(body, b"# Hi\n");
+        assert_eq!(percent_encode_query("hello world?"), "hello%20world%3F");
+    }
+
+    #[test]
     fn multi_session_tree_expands_recursively_without_navigating_and_reanchors() {
         let mut st = BrowserState::new();
         let initial_url = st.active_session().current_url.clone();
         assert_eq!(initial_url, "about:home");
 
-        // Root returns all 4 pre-populated sessions
+        // Root returns all 7 pre-populated sessions (local + live Gemini & Gopher)
         let roots = st.tree_children(None);
-        assert_eq!(roots.len(), 4);
+        assert_eq!(roots.len(), 7);
 
         // Expanding session 1 (about:home) loads its outgoing links without changing current_url
         let level1 = st.tree_children(Some(TreeNodeId(roots[0].key)));

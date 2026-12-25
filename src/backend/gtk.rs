@@ -2387,6 +2387,18 @@ fn tree_children(rows: &[TreeRow]) -> (Vec<usize>, Vec<Vec<usize>>) {
 unsafe fn set_tree_rows(w: &W, rows: &[TreeRow]) {
     unsafe {
         let tv = w.inner;
+        let vadj = gtk_scrolled_window_get_vadjustment(w.w);
+        let hadj = gtk_scrolled_window_get_hadjustment(w.w);
+        let saved_v = if !vadj.is_null() {
+            Some(gtk_adjustment_get_value(vadj))
+        } else {
+            None
+        };
+        let saved_h = if !hadj.is_null() {
+            Some(gtk_adjustment_get_value(hadj))
+        } else {
+            None
+        };
         let (roots, kids) = tree_children(rows);
         let mut iters: Vec<TreeIter> = vec![TreeIter::new(); rows.len()];
         // Fill the store while the view is detached (otherwise the view reacts to every row), and
@@ -2442,6 +2454,12 @@ unsafe fn set_tree_rows(w: &W, rows: &[TreeRow]) {
                 }
             }
         }
+        if let Some(v) = saved_v {
+            gtk_adjustment_set_value(vadj, v);
+        }
+        if let Some(h) = saved_h {
+            gtk_adjustment_set_value(hadj, h);
+        }
     }
 }
 
@@ -2470,7 +2488,33 @@ unsafe fn set_tree_selected(w: &W, node: &Option<u64>) {
                         }
                     }
                     gtk_tree_selection_select_path(selw, st.1);
-                    gtk_tree_view_scroll_to_cell(w.inner, st.1, NULL, 0, 0.0, 0.0);
+                    // Only scroll when the selected row is actually outside the visible range,
+                    // so refreshes and in-view selections do not jump the row to the top.
+                    let mut vis_start = NULL;
+                    let mut vis_end = NULL;
+                    let already_visible = if gtk_tree_view_get_visible_range(
+                        w.inner,
+                        &mut vis_start,
+                        &mut vis_end,
+                    ) != 0
+                    {
+                        let in_range = !vis_start.is_null()
+                            && !vis_end.is_null()
+                            && gtk_tree_path_compare(vis_start, st.1) <= 0
+                            && gtk_tree_path_compare(st.1, vis_end) <= 0;
+                        if !vis_start.is_null() {
+                            gtk_tree_path_free(vis_start);
+                        }
+                        if !vis_end.is_null() {
+                            gtk_tree_path_free(vis_end);
+                        }
+                        in_range
+                    } else {
+                        false
+                    };
+                    if !already_visible {
+                        gtk_tree_view_scroll_to_cell(w.inner, st.1, NULL, 0, 0.0, 0.0);
+                    }
                     gtk_tree_path_free(st.1);
                 }
             }

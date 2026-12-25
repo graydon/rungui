@@ -39,6 +39,8 @@ pub struct PageData {
     pub image: Option<ImageData>,
     pub image_format: Option<String>,
     pub links: Vec<LinkEntry>,
+    /// Present when a Gemini server returned status `10` (input) or `11` (sensitive input).
+    pub input_prompt: Option<(String, bool)>,
 }
 
 /// True for external web/mail schemes that should be handed off to the system browser.
@@ -84,10 +86,23 @@ pub fn is_expandable_link(url: &str) -> bool {
         }
         return matches!(ty, '1' | '7');
     }
-    if u.starts_with("about:") || u.starts_with("gemini://capsule.local") {
+    if u.starts_with("about:") || u.starts_with("gemini://") {
         return !is_binary_extension(u);
     }
     false
+}
+
+/// Percent-encode a Gemini `10`/`11` query string per RFC 3986.
+pub fn percent_encode_query(q: &str) -> String {
+    let mut out = String::with_capacity(q.len());
+    for &b in q.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 fn is_binary_extension(url: &str) -> bool {
@@ -363,22 +378,14 @@ pub fn fetch_page(url: &str) -> PageData {
             image: None,
             image_format: None,
             links: vec![],
+            input_prompt: None,
         };
     }
     if let Some(rest) = url.strip_prefix("gopher://") {
         return fetch_gopher_tcp(url, rest);
     }
     if url.starts_with("gemini://") {
-        let src = format!(
-            "# Gemini Transport Notice\n\n\
-            You requested:\n```\n{url}\n```\n\n\
-            > Gemini requires TLS 1.2+. To keep rungui strictly zero-dependency, live network \
-            fetching is enabled for plain-TCP `gopher://` servers while Gemini pages work via the \
-            built-in `about:*` and `gemini://capsule.local/*` capsules.\n\n\
-            => about:home Return to Start Capsule\n\
-            => gopher://capsule.local/1/ Explore Built-in Gopher Hole\n"
-        );
-        return build_text_page(url, DocKind::Gemtext, src);
+        return fetch_gemini_tls(url);
     }
     let src = format!(
         "# Unknown Address\n\nCould not open `{url}`.\n\n\
@@ -496,6 +503,7 @@ pub fn build_text_page(url: &str, kind: DocKind, source: String) -> PageData {
         image: None,
         image_format: None,
         links,
+        input_prompt: None,
     }
 }
 
@@ -516,6 +524,7 @@ pub fn build_binary_or_image_page(url: &str, bytes: Vec<u8>) -> PageData {
             image: Some(decoded),
             image_format: Some(fmt.to_string()),
             links: vec![],
+            input_prompt: None,
         };
     }
     let ext = img::guess_extension(url, &bytes);
@@ -540,6 +549,363 @@ pub fn build_binary_or_image_page(url: &str, bytes: Vec<u8>) -> PageData {
         image: None,
         image_format: None,
         links: vec![],
+        input_prompt: None,
+    }
+}
+
+// ------------------------------------------------------------------ Live Gemini over TLS (port 1965)
+
+/// Parse `gemini://host[:port]/...` into `(host, port)`.
+pub fn parse_gemini_authority(url: &str) -> Option<(String, u16)> {
+    let rest = url.strip_prefix("gemini://")?;
+    let auth = rest.split(['/', '?']).next()?;
+    if auth.is_empty() {
+        return None;
+    }
+    if let Some(bracket) = auth.strip_prefix('[') {
+        let (host, tail) = bracket.split_once(']')?;
+        let port = tail
+            .strip_prefix(':')
+            .and_then(|p| p.parse::<u16>().ok())
+            .unwrap_or(1965);
+        return Some((host.to_string(), port));
+    }
+    match auth.rsplit_once(':') {
+        Some((h, p)) => Some((h.to_string(), p.parse::<u16>().unwrap_or(1965))),
+        None => Some((auth.to_string(), 1965)),
+    }
+}
+
+/// Parse a raw Gemini wire response (`<STATUS><SPACE><META>\r\n<BODY>`).
+pub fn parse_gemini_response(url: &str, raw: &[u8]) -> Result<(u16, String, Vec<u8>), String> {
+    let mut header_end = None;
+    for i in 0..raw.len().saturating_sub(1).min(2048) {
+        if raw[i] == b'\r' && raw[i + 1] == b'\n' {
+            header_end = Some((i, i + 2));
+            break;
+        }
+        if raw[i] == b'\n' {
+            header_end = Some((i, i + 1));
+            break;
+        }
+    }
+    let (h_end, body_start) = header_end
+        .ok_or_else(|| format!("Malformed Gemini response from {url} (no CRLF header)"))?;
+    let header = String::from_utf8_lossy(&raw[..h_end]);
+    let mut parts = header.splitn(2, [' ', '\t']);
+    let code_str = parts.next().unwrap_or("").trim();
+    let code: u16 = code_str
+        .parse()
+        .map_err(|_| format!("Invalid Gemini status `{code_str}` from {url}"))?;
+    let meta = parts.next().unwrap_or("").trim().to_string();
+    Ok((code, meta, raw[body_start..].to_vec()))
+}
+
+fn fetch_gemini_tls(initial_url: &str) -> PageData {
+    let mut current = initial_url.to_string();
+    for _hop in 0..5 {
+        let Some((host, port)) = parse_gemini_authority(&current) else {
+            return build_text_page(
+                &current,
+                DocKind::Gemtext,
+                format!("# Invalid Gemini URL\n\n`{current}`\n\n=> about:home Home\n"),
+            );
+        };
+        let wire = match tls_exchange(&host, port, &format!("{current}\r\n")) {
+            Ok(b) => b,
+            Err(err) => {
+                let src = format!(
+                    "# Gemini Fetch Error\n\n\
+                    Address: `{current}`\n\n\
+                    > {err}\n\n\
+                    => about:home Return Home\n\
+                    => gemini://capsule.local/gemtext.gmi Local Gemtext Showcase\n"
+                );
+                return build_text_page(&current, DocKind::Gemtext, src);
+            }
+        };
+        let (status, meta, body) = match parse_gemini_response(&current, &wire) {
+            Ok(r) => r,
+            Err(err) => {
+                return build_text_page(
+                    &current,
+                    DocKind::Gemtext,
+                    format!("# Gemini Protocol Error\n\n> {err}\n\n=> about:home Home\n"),
+                );
+            }
+        };
+        match status / 10 {
+            1 => {
+                let sensitive = status == 11;
+                let prompt_text = if meta.is_empty() {
+                    "Server requests input:".to_string()
+                } else {
+                    meta
+                };
+                let mut page = build_text_page(
+                    &current,
+                    DocKind::Gemtext,
+                    format!(
+                        "# Input Required (Status {status})\n\n> {prompt_text}\n\n\
+                        Submit a query via the prompt or address bar (`{current}?query`).\n"
+                    ),
+                );
+                page.input_prompt = Some((prompt_text, sensitive));
+                return page;
+            }
+            2 => {
+                let mime = meta
+                    .split(';')
+                    .next()
+                    .unwrap_or("text/gemini")
+                    .trim()
+                    .to_ascii_lowercase();
+                if mime.is_empty() || mime == "text/gemini" {
+                    let text = String::from_utf8_lossy(&body).into_owned();
+                    return PageData {
+                        raw_bytes: body,
+                        ..build_text_page(&current, DocKind::Gemtext, text)
+                    };
+                }
+                if mime.starts_with("image/") {
+                    return build_binary_or_image_page(&current, body);
+                }
+                if mime.starts_with("text/") {
+                    let text = String::from_utf8_lossy(&body).into_owned();
+                    return PageData {
+                        raw_bytes: body,
+                        ..build_text_page(&current, DocKind::PlainText, text)
+                    };
+                }
+                return build_binary_or_image_page(&current, body);
+            }
+            3 => {
+                if meta.is_empty() {
+                    return build_text_page(
+                        &current,
+                        DocKind::Gemtext,
+                        "# Empty Redirect\n\n=> about:home Home\n".into(),
+                    );
+                }
+                let next = resolve_url(&current, &meta);
+                if !next.starts_with("gemini://") {
+                    return fetch_page(&next);
+                }
+                current = next;
+                continue;
+            }
+            _ => {
+                let src = format!(
+                    "# Gemini Status {status}\n\n\
+                    Address: `{current}`\n\n\
+                    > {meta}\n\n\
+                    => about:home Return Home\n"
+                );
+                return build_text_page(&current, DocKind::Gemtext, src);
+            }
+        }
+    }
+    build_text_page(
+        &current,
+        DocKind::Gemtext,
+        format!("# Too Many Redirects\n\nStopped at `{current}`.\n\n=> about:home Home\n"),
+    )
+}
+
+/// Perform a single Gemini TLS request/response exchange.
+/// On Unix, dynamically loads system `libssl` (`libssl.so.3` / `libssl.so.1.1` / `libssl.dylib`)
+/// with zero Rust crate dependencies; falls back to `openssl s_client` if `libssl` is absent.
+fn tls_exchange(host: &str, port: u16, request: &str) -> Result<Vec<u8>, String> {
+    #[cfg(unix)]
+    if let Some(res) = tls_libssl::exchange(host, port, request) {
+        return res;
+    }
+    tls_openssl_cli(host, port, request)
+}
+
+fn tls_openssl_cli(host: &str, port: u16, request: &str) -> Result<Vec<u8>, String> {
+    use std::process::Stdio;
+    let mut child = Command::new("openssl")
+        .args([
+            "s_client",
+            "-quiet",
+            "-no_ign_eof",
+            "-connect",
+            &format!("{host}:{port}"),
+            "-servername",
+            host,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("TLS unavailable (no libssl or openssl CLI): {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(request.as_bytes());
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("openssl s_client failed: {e}"))?;
+    if out.stdout.is_empty() {
+        return Err(format!("Could not connect via TLS to {host}:{port}"));
+    }
+    Ok(out.stdout)
+}
+
+#[cfg(unix)]
+mod tls_libssl {
+    use std::ffi::{CString, c_char, c_int, c_long, c_void};
+    use std::net::{TcpStream, ToSocketAddrs};
+    use std::os::fd::AsRawFd;
+    use std::sync::OnceLock;
+    use std::time::Duration;
+
+    const RTLD_LAZY: c_int = 1;
+    const SSL_CTRL_SET_TLSEXT_HOSTNAME: c_int = 55;
+    const TLSEXT_NAMETYPE_HOST_NAME: c_long = 0;
+
+    unsafe extern "C" {
+        fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    }
+
+    type FnTlsMethod = unsafe extern "C" fn() -> *const c_void;
+    type FnCtxNew = unsafe extern "C" fn(*const c_void) -> *mut c_void;
+    type FnCtxFree = unsafe extern "C" fn(*mut c_void);
+    type FnSslNew = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
+    type FnSslFree = unsafe extern "C" fn(*mut c_void);
+    type FnSslSetFd = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
+    type FnSslCtrl = unsafe extern "C" fn(*mut c_void, c_int, c_long, *mut c_void) -> c_long;
+    type FnSslConnect = unsafe extern "C" fn(*mut c_void) -> c_int;
+    type FnSslWrite = unsafe extern "C" fn(*mut c_void, *const c_void, c_int) -> c_int;
+    type FnSslRead = unsafe extern "C" fn(*mut c_void, *mut c_void, c_int) -> c_int;
+    type FnSslShutdown = unsafe extern "C" fn(*mut c_void) -> c_int;
+
+    struct SslApi {
+        tls_client_method: FnTlsMethod,
+        ctx_new: FnCtxNew,
+        ctx_free: FnCtxFree,
+        ssl_new: FnSslNew,
+        ssl_free: FnSslFree,
+        ssl_set_fd: FnSslSetFd,
+        ssl_ctrl: FnSslCtrl,
+        ssl_connect: FnSslConnect,
+        ssl_write: FnSslWrite,
+        ssl_read: FnSslRead,
+        ssl_shutdown: FnSslShutdown,
+    }
+
+    unsafe impl Send for SslApi {}
+    unsafe impl Sync for SslApi {}
+
+    fn api() -> Option<&'static SslApi> {
+        static API: OnceLock<Option<SslApi>> = OnceLock::new();
+        API.get_or_init(|| unsafe {
+            #[cfg(target_os = "macos")]
+            let libs = ["libssl.3.dylib", "libssl.dylib", "/opt/homebrew/lib/libssl.dylib"];
+            #[cfg(not(target_os = "macos"))]
+            let libs = ["libssl.so.3", "libssl.so.1.1", "libssl.so"];
+            let mut handle: *mut c_void = std::ptr::null_mut();
+            for name in libs {
+                if let Ok(c) = CString::new(name) {
+                    let h = dlopen(c.as_ptr(), RTLD_LAZY);
+                    if !h.is_null() {
+                        handle = h;
+                        break;
+                    }
+                }
+            }
+            if handle.is_null() {
+                return None;
+            }
+            macro_rules! sym {
+                ($name:literal, $ty:ty) => {{
+                    let c = CString::new($name).ok()?;
+                    let p = dlsym(handle, c.as_ptr());
+                    if p.is_null() {
+                        return None;
+                    }
+                    std::mem::transmute::<*mut c_void, $ty>(p)
+                }};
+            }
+            Some(SslApi {
+                tls_client_method: sym!("TLS_client_method", FnTlsMethod),
+                ctx_new: sym!("SSL_CTX_new", FnCtxNew),
+                ctx_free: sym!("SSL_CTX_free", FnCtxFree),
+                ssl_new: sym!("SSL_new", FnSslNew),
+                ssl_free: sym!("SSL_free", FnSslFree),
+                ssl_set_fd: sym!("SSL_set_fd", FnSslSetFd),
+                ssl_ctrl: sym!("SSL_ctrl", FnSslCtrl),
+                ssl_connect: sym!("SSL_connect", FnSslConnect),
+                ssl_write: sym!("SSL_write", FnSslWrite),
+                ssl_read: sym!("SSL_read", FnSslRead),
+                ssl_shutdown: sym!("SSL_shutdown", FnSslShutdown),
+            })
+        })
+        .as_ref()
+    }
+
+    pub fn exchange(host: &str, port: u16, request: &str) -> Option<Result<Vec<u8>, String>> {
+        let a = api()?;
+        Some((|| -> Result<Vec<u8>, String> {
+            let addr = format!("{host}:{port}");
+            let sock = addr
+                .to_socket_addrs()
+                .map_err(|e| format!("DNS lookup failed for {addr}: {e}"))?
+                .next()
+                .ok_or_else(|| format!("No address resolved for {addr}"))?;
+            let stream = TcpStream::connect_timeout(&sock, Duration::from_secs(4))
+                .map_err(|e| format!("TCP connect failed to {addr}: {e}"))?;
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(4)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(4)));
+
+            let c_host = CString::new(host).map_err(|_| "Invalid host name".to_string())?;
+            unsafe {
+                let ctx = (a.ctx_new)((a.tls_client_method)());
+                if ctx.is_null() {
+                    return Err("SSL_CTX_new failed".into());
+                }
+                let ssl = (a.ssl_new)(ctx);
+                if ssl.is_null() {
+                    (a.ctx_free)(ctx);
+                    return Err("SSL_new failed".into());
+                }
+                let _ = (a.ssl_ctrl)(
+                    ssl,
+                    SSL_CTRL_SET_TLSEXT_HOSTNAME,
+                    TLSEXT_NAMETYPE_HOST_NAME,
+                    c_host.as_ptr() as *mut c_void,
+                );
+                (a.ssl_set_fd)(ssl, stream.as_raw_fd());
+                let res = (|| -> Result<Vec<u8>, String> {
+                    if (a.ssl_connect)(ssl) != 1 {
+                        return Err(format!("TLS handshake failed with {addr}"));
+                    }
+                    let req = request.as_bytes();
+                    let wrote = (a.ssl_write)(ssl, req.as_ptr().cast(), req.len() as c_int);
+                    if wrote <= 0 {
+                        return Err(format!("TLS write failed to {addr}"));
+                    }
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 8192];
+                    while buf.len() < 4 * 1024 * 1024 {
+                        let n = (a.ssl_read)(ssl, chunk.as_mut_ptr().cast(), chunk.len() as c_int);
+                        if n <= 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n as usize]);
+                    }
+                    let _ = (a.ssl_shutdown)(ssl);
+                    if buf.is_empty() {
+                        return Err(format!("Empty Gemini response from {addr}"));
+                    }
+                    Ok(buf)
+                })();
+                (a.ssl_free)(ssl);
+                (a.ctx_free)(ctx);
+                res
+            }
+        })())
     }
 }
 
@@ -650,10 +1016,13 @@ fn builtin_page(url: &str) -> Option<PageData> {
             => gemini://capsule.local/architecture.gmi How rungui Virtual Views & RichText Work\n\
             => gemini://capsule.local/log.gmi Sample Capsule Devlog\n\
             => gopher://capsule.local/1/ Local Gopher Hole (RFC 1436 Menu)\n\n\
-            ## Live Gopherspace & External Links\n\
-            => gopher://gopher.floodgap.com/1/ Floodgap Systems (live TCP if online)\n\
-            => gopher://sdf.org/1/ SDF Public Access UNIX System\n\
-            => https://geminiprotocol.net/ Project Gemini Specification (Web Browser)\n\n\
+            ## Live Geminispace & Gopherspace\n\
+            => gemini://geminiprotocol.net/ Project Gemini Official Capsule (Live TLS)\n\
+            => gemini://geminispace.info/ Geminispace Search Engine (Live TLS)\n\
+            => gemini://warmedal.se/~antenna/ Antenna Capsule Feed Aggregator (Live TLS)\n\
+            => gopher://gopher.floodgap.com/1/ Floodgap Systems (Live Gopher TCP)\n\
+            => gopher://sdf.org/1/ SDF Public Access UNIX System (Live Gopher TCP)\n\
+            => https://geminiprotocol.net/ Project Gemini Website (External Browser)\n\n\
             > Tip: Expand any session in the sidebar to inspect its outgoing links (and their \
             links) lazily. Click Re-anchor to root the active session at its current page.\n"
                 .into(),
