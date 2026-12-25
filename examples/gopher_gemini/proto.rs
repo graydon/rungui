@@ -1,9 +1,13 @@
-//! Gopher (RFC 1436) and Gemini (`text/gemini`) protocol parsers, built-in offline capsule, and
-//! live zero-dependency TCP Gopher fetcher.
+//! Gopher (RFC 1436 / RFC 4266) and Gemini (`text/gemini`) protocol parsers, built-in offline
+//! capsule with sample images & binaries, live zero-dependency TCP Gopher fetcher, and safe
+//! OS external-viewer / web-browser launcher.
 
-use rungui::{Color, RichDoc, TextStyle};
+use crate::img;
+use rungui::{Color, ImageData, RichDoc, TextStyle};
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::path::PathBuf;
+use std::process::Command;
 use std::time::Duration;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -11,6 +15,9 @@ pub enum DocKind {
     Gemtext,
     Gophermap,
     PlainText,
+    Image,
+    Binary,
+    External,
 }
 
 #[derive(Clone, Debug)]
@@ -28,27 +35,153 @@ pub struct PageData {
     pub title: String,
     pub kind: DocKind,
     pub source: String,
+    pub raw_bytes: Vec<u8>,
+    pub image: Option<ImageData>,
+    pub image_format: Option<String>,
     pub links: Vec<LinkEntry>,
+}
+
+/// True for external web/mail schemes that should be handed off to the system browser.
+pub fn is_external_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("mailto:")
+        || lower.starts_with("ftp://")
+}
+
+/// True if a URL points to an image (by Gopher type or file extension).
+pub fn is_image_url(url: &str) -> bool {
+    let u = url.trim();
+    if let Some(rest) = u.strip_prefix("gopher://") {
+        let (_, ty, _) = parse_gopher_url(rest);
+        if matches!(ty, 'g' | 'I' | 'p') {
+            return true;
+        }
+    }
+    let clean = u.split('?').next().unwrap_or(u).to_ascii_lowercase();
+    clean.ends_with(".png")
+        || clean.ends_with(".gif")
+        || clean.ends_with(".bmp")
+        || clean.ends_with(".ppm")
+        || clean.ends_with(".pgm")
+        || clean.ends_with(".pnm")
+        || clean.ends_with(".jpg")
+        || clean.ends_with(".jpeg")
+        || clean.ends_with(".webp")
+}
+
+/// True if a link can be expanded lazily in the sidebar link-graph tree without side effects.
+pub fn is_expandable_link(url: &str) -> bool {
+    let u = url.trim();
+    if u.is_empty() || is_external_url(u) || is_image_url(u) {
+        return false;
+    }
+    if let Some(rest) = u.strip_prefix("gopher://") {
+        let (_, ty, sel) = parse_gopher_url(rest);
+        if ty == '7' && !sel.contains('?') && !sel.contains('\t') {
+            return false; // interactive search prompt requires user input first
+        }
+        return matches!(ty, '1' | '7');
+    }
+    if u.starts_with("about:") || u.starts_with("gemini://capsule.local") {
+        return !is_binary_extension(u);
+    }
+    false
+}
+
+fn is_binary_extension(url: &str) -> bool {
+    let clean = url.split('?').next().unwrap_or(url).to_ascii_lowercase();
+    for ext in [
+        ".bin", ".zip", ".tar", ".gz", ".pdf", ".mp3", ".ogg", ".wav", ".exe", ".dmg",
+    ] {
+        if clean.ends_with(ext) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Parse `host[:port][/[type]selector]` per RFC 4266, gracefully handling URLs that omit the
+/// single-character item type (defaulting to `'1'` menu).
+pub fn parse_gopher_url(rest: &str) -> (String, char, String) {
+    let (host_port, path) = match rest.split_once('/') {
+        Some((hp, p)) => (hp, p),
+        None => (rest, ""),
+    };
+    let addr = if host_port.contains(':') {
+        host_port.to_string()
+    } else {
+        format!("{host_port}:70")
+    };
+    if path.is_empty() {
+        return (addr, '1', String::new());
+    }
+    let mut chars = path.chars();
+    let first = chars.next().unwrap_or('1');
+    let tail = chars.as_str();
+    let known_type = matches!(
+        first,
+        '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9' | 'g' | 'h' | 'I' | 'p' | 's' | 'd'
+    );
+    // Treat `first` as an RFC 4266 item type if it is a known type char AND either nothing follows,
+    // a `/` follows (standard `/1/docs`), or it is a digit type (`0..=9`) or `g`/`I`/`h` with selector.
+    // Plain paths like `gopher://host/world` (where `w` is not a type) default to type `'1'`.
+    if known_type {
+        (addr, first, tail.to_string())
+    } else {
+        (addr, '1', format!("/{path}"))
+    }
+}
+
+/// Heuristic: detect RFC 1436 Gophermap payloads even when the URL lacked a `/1` type prefix.
+pub fn looks_like_gophermap(text: &str) -> bool {
+    let mut valid_lines = 0usize;
+    let mut checked = 0usize;
+    for raw in text.lines() {
+        let line = raw.trim_end_matches('\r');
+        if line.is_empty() || line == "." {
+            continue;
+        }
+        checked += 1;
+        if checked > 40 {
+            break;
+        }
+        let mut parts = line.split('\t');
+        let p0 = parts.next();
+        let p1 = parts.next();
+        let p2 = parts.next();
+        let p3 = parts.next();
+        if let (Some(a), Some(_), Some(_), Some(port)) = (p0, p1, p2, p3) {
+            if !a.is_empty() && port.trim().parse::<u16>().is_ok() {
+                valid_lines += 1;
+            }
+        }
+    }
+    checked > 0 && valid_lines >= 2 && valid_lines * 2 >= checked
 }
 
 /// Resolve a relative Gemini/about link against a base URL.
 pub fn resolve_url(base: &str, href: &str) -> String {
     let href = href.trim();
-    if href.contains("://") || href.starts_with("about:") {
+    if href.contains("://") || href.starts_with("about:") || href.starts_with("mailto:") {
         return href.to_string();
     }
-    if let Some((scheme, rest)) = base.split_once("://") {
-        let host = rest.split('/').next().unwrap_or("");
+    if let Some(rest) = base.strip_prefix("gemini://") {
+        let host = rest.split('/').next().unwrap_or("capsule.local");
         if href.starts_with('/') {
-            return format!("{scheme}://{host}{href}");
+            return format!("gemini://{host}{href}");
         }
-        let dir = match rest.rfind('/') {
-            Some(i) => &rest[..=i],
-            None => return format!("{scheme}://{host}/{href}"),
+        let prefix = match base.rfind('/') {
+            Some(i) if i >= "gemini://".len() + host.len() => &base[..=i],
+            _ => return format!("gemini://{host}/{href}"),
         };
-        return format!("{scheme}://{dir}{href}");
+        return format!("{prefix}{href}");
     }
-    href.to_string()
+    if href.starts_with('/') {
+        return format!("gemini://capsule.local{href}");
+    }
+    format!("gemini://capsule.local/{href}")
 }
 
 /// Parse Gemtext (`text/gemini`) into a [`RichDoc`] and extracted [`LinkEntry`] list.
@@ -59,7 +192,8 @@ pub fn render_gemtext(base_url: &str, src: &str) -> (RichDoc, Vec<LinkEntry>, St
     let mut in_pre = false;
     let mut pre_buf = String::new();
 
-    for line in src.lines() {
+    for raw in src.lines() {
+        let line = raw.trim_end_matches('\r');
         if line.starts_with("```") {
             if in_pre {
                 doc.code_block(&pre_buf);
@@ -75,43 +209,58 @@ pub fn render_gemtext(base_url: &str, src: &str) -> (RichDoc, Vec<LinkEntry>, St
             pre_buf.push('\n');
             continue;
         }
-        if let Some(h) = line.strip_prefix("### ") {
+        if let Some(h) = line.strip_prefix("###") {
             doc.heading(3, h.trim());
-        } else if let Some(h) = line.strip_prefix("## ") {
+        } else if let Some(h) = line.strip_prefix("##") {
             doc.heading(2, h.trim());
-        } else if let Some(h) = line.strip_prefix("# ") {
+        } else if let Some(h) = line.strip_prefix('#') {
             let t = h.trim();
-            if title == base_url {
+            if title == base_url && !t.is_empty() {
                 title = t.to_string();
             }
             doc.heading(1, t);
         } else if let Some(rest) = line.strip_prefix("=>") {
             let rest = rest.trim();
-            let (raw_url, label) = match rest.split_once(char::is_whitespace) {
-                Some((u, l)) => (u.trim(), l.trim()),
-                None => (rest, rest),
-            };
-            if !raw_url.is_empty() {
-                let target = resolve_url(base_url, raw_url);
-                let display = if label.is_empty() { &target } else { label };
-                doc.styled("  → ", TextStyle::new().bold().fg(Color::from_hex(0x0D9488)));
-                doc.link(display, &target);
+            if !rest.is_empty() {
+                let (href, label) = match rest.find(char::is_whitespace) {
+                    Some(i) => (&rest[..i], rest[i..].trim()),
+                    None => (rest, rest),
+                };
+                let target = resolve_url(base_url, href);
+                let disp = if label.is_empty() { &target } else { label };
+                let (badge, col) = if is_image_url(&target) {
+                    ("IMG", Color::from_hex(0x7C3AED))
+                } else if is_external_url(&target) {
+                    ("WEB", Color::from_hex(0x2563EB))
+                } else if target.starts_with("gopher://") {
+                    ("GPH", Color::from_hex(0x059669))
+                } else {
+                    ("GMI", Color::from_hex(0x0284C7))
+                };
                 doc.styled(
-                    format!("  ({raw_url})\n"),
-                    TextStyle::new().fg(Color::GRAY).scale(0.85),
+                    format!("  [{badge}] "),
+                    TextStyle::new().bold().monospace().fg(col),
                 );
+                doc.link(disp, &target);
+                if disp != target {
+                    doc.styled(
+                        format!("  ({target})"),
+                        TextStyle::new().fg(Color::GRAY).scale(0.88),
+                    );
+                }
+                doc.newline();
                 links.push(LinkEntry {
-                    kind_badge: "GEM".into(),
-                    label: display.to_string(),
+                    kind_badge: badge.into(),
+                    label: disp.to_string(),
                     target,
                     is_query: false,
                 });
             }
         } else if let Some(q) = line.strip_prefix('>') {
             doc.quote(q.trim());
-        } else if let Some(item) = line.strip_prefix("* ") {
-            doc.styled("  • ", TextStyle::new().bold().fg(Color::from_hex(0x2563EB)));
-            doc.plain(format!("{item}\n"));
+        } else if let Some(li) = line.strip_prefix("* ") {
+            doc.styled("  • ", TextStyle::new().bold().fg(Color::from_hex(0x0284C7)));
+            doc.plain(format!("{li}\n"));
         } else if line.trim().is_empty() {
             doc.newline();
         } else {
@@ -140,8 +289,8 @@ pub fn render_gophermap(base_url: &str, src: &str) -> (RichDoc, Vec<LinkEntry>, 
         let parts: Vec<&str> = chars.as_str().split('\t').collect();
         let display = parts.first().copied().unwrap_or("");
         let selector = parts.get(1).copied().unwrap_or("");
-        let host = parts.get(2).copied().unwrap_or("");
-        let port = parts.get(3).copied().unwrap_or("70");
+        let host = parts.get(2).copied().unwrap_or("").trim();
+        let port = parts.get(3).copied().unwrap_or("70").trim();
 
         if ty == 'i' {
             doc.styled(format!("{display}\n"), TextStyle::new().monospace());
@@ -158,12 +307,13 @@ pub fn render_gophermap(base_url: &str, src: &str) -> (RichDoc, Vec<LinkEntry>, 
             '0' => ("TXT", Color::from_hex(0x0284C7), false),
             '1' => ("DIR", Color::from_hex(0x059669), false),
             '7' => ("QRY", Color::from_hex(0xD97706), true),
-            'g' | 'I' => ("IMG", Color::from_hex(0x7C3AED), false),
+            'g' | 'I' | 'p' => ("IMG", Color::from_hex(0x7C3AED), false),
             'h' => ("WEB", Color::from_hex(0x2563EB), false),
             _ => ("BIN", Color::GRAY, false),
         };
-        let target = if ty == 'h' && selector.starts_with("URL:") {
-            selector.trim_start_matches("URL:").to_string()
+        let url_sel = selector.trim_start_matches('/');
+        let target = if ty == 'h' && url_sel.starts_with("URL:") {
+            url_sel.trim_start_matches("URL:").to_string()
         } else if host == "capsule.local" {
             format!("gopher://capsule.local/{ty}{selector}")
         } else if port == "70" || port.is_empty() {
@@ -191,11 +341,29 @@ pub fn render_gophermap(base_url: &str, src: &str) -> (RichDoc, Vec<LinkEntry>, 
     (doc, links, format!("Gopher: {base_url}"))
 }
 
-/// Fetch either a built-in offline capsule page or a real live `gopher://` URL over TCP.
+/// Fetch a built-in capsule page, live TCP `gopher://` resource, or classify an external URL.
 pub fn fetch_page(url: &str) -> PageData {
     let url = url.trim();
     if let Some(p) = builtin_page(url) {
         return p;
+    }
+    if is_external_url(url) {
+        let src = format!(
+            "# External Link\n\n\
+            This address uses an external scheme outside Gopher/Gemini:\n\n\
+            ```\n{url}\n```\n\n\
+            Use **Open in Browser** above to launch your system web browser or handler.\n"
+        );
+        return PageData {
+            url: url.to_string(),
+            title: format!("External: {url}"),
+            kind: DocKind::External,
+            source: src,
+            raw_bytes: url.as_bytes().to_vec(),
+            image: None,
+            image_format: None,
+            links: vec![],
+        };
     }
     if let Some(rest) = url.strip_prefix("gopher://") {
         return fetch_gopher_tcp(url, rest);
@@ -210,7 +378,7 @@ pub fn fetch_page(url: &str) -> PageData {
             => about:home Return to Start Capsule\n\
             => gopher://capsule.local/1/ Explore Built-in Gopher Hole\n"
         );
-        return build_page(url, DocKind::Gemtext, src);
+        return build_text_page(url, DocKind::Gemtext, src);
     }
     let src = format!(
         "# Unknown Address\n\nCould not open `{url}`.\n\n\
@@ -219,40 +387,38 @@ pub fn fetch_page(url: &str) -> PageData {
         => about:gemtext Gemtext Spec & Examples\n\
         => gopher://capsule.local/1/ Local Gopher Hole\n"
     );
-    build_page(url, DocKind::Gemtext, src)
+    build_text_page(url, DocKind::Gemtext, src)
 }
 
 fn fetch_gopher_tcp(full_url: &str, rest: &str) -> PageData {
-    let (host_port, path) = match rest.split_once('/') {
-        Some((hp, p)) => (hp, p),
-        None => (rest, ""),
-    };
-    let addr = if host_port.contains(':') {
-        host_port.to_string()
+    let (addr, item_type, raw_selector) = parse_gopher_url(rest);
+    // Per RFC 1436, Type-7 search queries travel as `selector<TAB>query\r\n`.
+    let wire_selector = if item_type == '7' {
+        match raw_selector.split_once('?') {
+            Some((sel, q)) => format!("{sel}\t{q}"),
+            None => raw_selector.clone(),
+        }
     } else {
-        format!("{host_port}:70")
+        raw_selector.clone()
     };
-    let (item_type, selector) = if let Some(first) = path.chars().next() {
-        (first, &path[first.len_utf8()..])
-    } else {
-        ('1', "")
-    };
-    let res = (|| -> Result<String, String> {
+
+    let res = (|| -> Result<Vec<u8>, String> {
         let sock = addr
             .to_socket_addrs()
             .map_err(|e| format!("DNS lookup failed for {addr}: {e}"))?
             .next()
             .ok_or_else(|| format!("No address resolved for {addr}"))?;
-        let mut stream = TcpStream::connect_timeout(&sock, Duration::from_secs(3))
+        let mut stream = TcpStream::connect_timeout(&sock, Duration::from_secs(4))
             .map_err(|e| format!("Connect failed to {addr}: {e}"))?;
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(4)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(4)));
         stream
-            .write_all(format!("{selector}\r\n").as_bytes())
+            .write_all(format!("{wire_selector}\r\n").as_bytes())
             .map_err(|e| format!("Write failed: {e}"))?;
         let mut buf = Vec::new();
-        let mut chunk = [0u8; 4096];
-        while buf.len() < 256 * 1024 {
+        let mut chunk = [0u8; 8192];
+        // Up to 4 MiB so images / files download cleanly while remaining bounded.
+        while buf.len() < 4 * 1024 * 1024 {
             match stream.read(&mut chunk) {
                 Ok(0) => break,
                 Ok(n) => buf.extend_from_slice(&chunk[..n]),
@@ -264,17 +430,11 @@ fn fetch_gopher_tcp(full_url: &str, rest: &str) -> PageData {
                 }
             }
         }
-        Ok(String::from_utf8_lossy(&buf).into_owned())
+        Ok(buf)
     })();
+
     match res {
-        Ok(body) => {
-            let kind = if item_type == '1' || item_type == '7' {
-                DocKind::Gophermap
-            } else {
-                DocKind::PlainText
-            };
-            build_page(full_url, kind, body)
-        }
+        Ok(bytes) => build_gopher_response(full_url, item_type, bytes),
         Err(err) => {
             let src = format!(
                 "# Gopher Fetch Error\n\n\
@@ -283,30 +443,149 @@ fn fetch_gopher_tcp(full_url: &str, rest: &str) -> PageData {
                 => about:home Return Home\n\
                 => gopher://capsule.local/1/ Browse Offline Gopher Hole\n"
             );
-            build_page(full_url, DocKind::Gemtext, src)
+            build_text_page(full_url, DocKind::Gemtext, src)
         }
     }
 }
 
-pub fn build_page(url: &str, kind: DocKind, source: String) -> PageData {
+fn build_gopher_response(full_url: &str, item_type: char, bytes: Vec<u8>) -> PageData {
+    // 1. Sniff decodable inline images regardless of type byte.
+    if matches!(item_type, 'g' | 'I' | 'p') || is_image_url(full_url) {
+        return build_binary_or_image_page(full_url, bytes);
+    }
+    if matches!(item_type, '4' | '5' | '6' | '9' | 's' | 'd') {
+        return build_binary_or_image_page(full_url, bytes);
+    }
+    let body = String::from_utf8_lossy(&bytes).into_owned();
+    // 2. Always treat type '1'/'7' as Gophermap, AND auto-detect Gophermaps when a server
+    //    returns RFC 1436 menu lines under an ambiguous or omitted type.
+    if item_type == '1' || item_type == '7' || (item_type != '0' && looks_like_gophermap(&body)) {
+        return PageData {
+            raw_bytes: bytes,
+            ..build_text_page(full_url, DocKind::Gophermap, body)
+        };
+    }
+    if item_type == '0' && looks_like_gophermap(&body) && body.lines().take(5).all(|l| l.contains('\t')) {
+        return PageData {
+            raw_bytes: bytes,
+            ..build_text_page(full_url, DocKind::Gophermap, body)
+        };
+    }
+    if item_type == 'h' {
+        return build_binary_or_image_page(full_url, bytes);
+    }
+    PageData {
+        raw_bytes: bytes,
+        ..build_text_page(full_url, DocKind::PlainText, body)
+    }
+}
+
+pub fn build_text_page(url: &str, kind: DocKind, source: String) -> PageData {
     let (_, links, title) = match kind {
         DocKind::Gemtext => render_gemtext(url, &source),
         DocKind::Gophermap => render_gophermap(url, &source),
-        DocKind::PlainText => (RichDoc::new(), vec![], url.to_string()),
+        _ => (RichDoc::new(), vec![], url.to_string()),
     };
+    let raw_bytes = source.as_bytes().to_vec();
     PageData {
         url: url.to_string(),
         title,
         kind,
         source,
+        raw_bytes,
+        image: None,
+        image_format: None,
         links,
     }
 }
 
+pub fn build_binary_or_image_page(url: &str, bytes: Vec<u8>) -> PageData {
+    if let Some((decoded, fmt)) = img::decode_image(&bytes) {
+        let info = format!(
+            "Inline {fmt} image — {}x{} px ({} bytes)\nURL: {url}\n",
+            decoded.w,
+            decoded.h,
+            bytes.len()
+        );
+        return PageData {
+            url: url.to_string(),
+            title: format!("Image ({fmt} {}x{}): {url}", decoded.w, decoded.h),
+            kind: DocKind::Image,
+            source: info,
+            raw_bytes: bytes,
+            image: Some(decoded),
+            image_format: Some(fmt.to_string()),
+            links: vec![],
+        };
+    }
+    let ext = img::guess_extension(url, &bytes);
+    let hex = hex_preview(&bytes, 256);
+    let src = format!(
+        "# Binary / Unsupported Media (.{ext})\n\n\
+        Address: `{url}`\n\
+        Size: {} bytes\n\n\
+        Use **Save As...** or **Open Externally** in the bar above to save or launch this file \
+        in your system's default viewer.\n\n\
+        ## Hex Preview (first {} bytes)\n\
+        ```\n{hex}```\n",
+        bytes.len(),
+        bytes.len().min(256)
+    );
+    PageData {
+        url: url.to_string(),
+        title: format!("File (.{ext}, {} bytes)", bytes.len()),
+        kind: DocKind::Binary,
+        source: src,
+        raw_bytes: bytes,
+        image: None,
+        image_format: None,
+        links: vec![],
+    }
+}
+
+fn hex_preview(bytes: &[u8], max_bytes: usize) -> String {
+    let mut out = String::new();
+    for (i, chunk) in bytes.iter().take(max_bytes).collect::<Vec<_>>().chunks(16).enumerate() {
+        out.push_str(&format!("{:04x}  ", i * 16));
+        for j in 0..16 {
+            if let Some(&b) = chunk.get(j) {
+                out.push_str(&format!("{b:02x} "));
+            } else {
+                out.push_str("   ");
+            }
+        }
+        out.push(' ');
+        for &&b in chunk {
+            let c = if b.is_ascii_graphic() || b == b' ' {
+                b as char
+            } else {
+                '.'
+            };
+            out.push(c);
+        }
+        out.push('\n');
+    }
+    out
+}
+
 pub fn render_page(page: &PageData) -> RichDoc {
     match page.kind {
-        DocKind::Gemtext => render_gemtext(&page.url, &page.source).0,
+        DocKind::Gemtext | DocKind::Binary | DocKind::External => {
+            render_gemtext(&page.url, &page.source).0
+        }
         DocKind::Gophermap => render_gophermap(&page.url, &page.source).0,
+        DocKind::Image => {
+            let mut doc = RichDoc::new();
+            let fmt = page.image_format.as_deref().unwrap_or("Image");
+            doc.heading(2, &format!("Inline {fmt} Image"));
+            doc.plain(&page.source);
+            doc.newline();
+            doc.styled(
+                "Displayed inline above. Use Save As... or Open Externally to export or inspect at full resolution.\n",
+                TextStyle::new().italic().fg(Color::GRAY),
+            );
+            doc
+        }
         DocKind::PlainText => {
             let mut doc = RichDoc::new();
             doc.heading(3, &page.url);
@@ -316,28 +595,83 @@ pub fn render_page(page: &PageData) -> RichDoc {
     }
 }
 
+/// Launch a URL or local file path using the OS default browser / application (no shell quoting).
+pub fn spawn_external(target: &str) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = Command::new("open");
+        c.arg(target);
+        c
+    };
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = Command::new("cmd");
+        c.args(["/C", "start", "", target]);
+        c
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut cmd = {
+        let mut c = Command::new("xdg-open");
+        c.arg(target);
+        c
+    };
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Failed to launch external handler for {target}: {e}"))
+}
+
+/// Write `bytes` to a temporary file with an appropriate extension and open it in the OS viewer.
+pub fn open_bytes_externally(url: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+    let ext = img::guess_extension(url, bytes);
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in url.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    let path = std::env::temp_dir().join(format!("rungui-smollnet-{h:016x}.{ext}"));
+    std::fs::write(&path, bytes)
+        .map_err(|e| format!("Could not write temp file {}: {e}", path.display()))?;
+    spawn_external(&path.to_string_lossy())?;
+    Ok(path)
+}
+
 fn builtin_page(url: &str) -> Option<PageData> {
     match url {
-        "about:home" | "gemini://capsule.local/" => Some(build_page(
+        "about:home" | "gemini://capsule.local/" => Some(build_text_page(
             url,
             DocKind::Gemtext,
             "# Smollnet — Gopher & Gemini Browser\n\n\
-            Welcome to the rungui Gopher & Gemini browser example. Everything here renders using \
-            native RichText spans, clickable links, a lazy virtual Tree sidebar, a virtual Links \
-            table, and an interactive Canvas site-map.\n\n\
+            Welcome to the rungui Gopher & Gemini browser example. Each top-level entry in the \
+            sidebar is an independent retained session whose outgoing links can be expanded \
+            recursively before navigating.\n\n\
             ## Explore Local Capsule\n\
+            => gemini://capsule.local/banner.bmp Capsule Orbital Diagram (Inline BMP)\n\
             => gemini://capsule.local/gemtext.gmi Gemtext Formatting Showcase\n\
             => gemini://capsule.local/architecture.gmi How rungui Virtual Views & RichText Work\n\
             => gemini://capsule.local/log.gmi Sample Capsule Devlog\n\
             => gopher://capsule.local/1/ Local Gopher Hole (RFC 1436 Menu)\n\n\
-            ## Live Gopherspace (Plain TCP)\n\
+            ## Live Gopherspace & External Links\n\
             => gopher://gopher.floodgap.com/1/ Floodgap Systems (live TCP if online)\n\
-            => gopher://sdf.org/1/ SDF Public Access UNIX System\n\n\
-            > Tip: Click any link above, expand folders in the left navigation tree, or switch to \
-            the Site Map tab to click previously visited nodes on the Canvas.\n"
+            => gopher://sdf.org/1/ SDF Public Access UNIX System\n\
+            => https://geminiprotocol.net/ Project Gemini Specification (Web Browser)\n\n\
+            > Tip: Expand any session in the sidebar to inspect its outgoing links (and their \
+            links) lazily. Click Re-anchor to root the active session at its current page.\n"
                 .into(),
         )),
-        "gemini://capsule.local/gemtext.gmi" | "about:gemtext" => Some(build_page(
+        "gemini://capsule.local/banner.bmp" => {
+            Some(build_binary_or_image_page(url, img::sample_capsule_bmp()))
+        }
+        "gopher://capsule.local/g/logo.gif" => {
+            Some(build_binary_or_image_page(url, img::sample_gopher_gif()))
+        }
+        "gopher://capsule.local/9/sample.bin" => {
+            let mut payload = b"RUNGUI-SAMPLE-ARCHIVE\x00\x01\x02\x03".to_vec();
+            for i in 0u8..128 {
+                payload.push(i.wrapping_mul(17).wrapping_add(5));
+            }
+            Some(build_binary_or_image_page(url, payload))
+        }
+        "gemini://capsule.local/gemtext.gmi" | "about:gemtext" => Some(build_text_page(
             url,
             DocKind::Gemtext,
             "# Gemtext Formatting Showcase\n\n\
@@ -357,43 +691,46 @@ fn builtin_page(url: &str) -> Option<PageData> {
                .link(\"Visit Home\", \"about:home\");\n\
             rich_text.set_doc(&doc);\n\
             ```\n\n\
+            => gemini://capsule.local/banner.bmp View Inline Capsule Banner (BMP)\n\
             => about:home Back to Home Capsule\n\
             => gemini://capsule.local/architecture.gmi Next: Architecture Notes\n"
                 .into(),
         )),
-        "gemini://capsule.local/architecture.gmi" => Some(build_page(
+        "gemini://capsule.local/architecture.gmi" => Some(build_text_page(
             url,
             DocKind::Gemtext,
             "# Architecture Notes\n\n\
             This browser exercises four major capabilities of rungui:\n\n\
-            ## 1. RichText Document Rendering\n\
-            Uses GtkTextView + GtkTextTag (GTK3), RichEdit + CHARFORMAT2W + EN_LINK (Win32), and \
-            NSTextView + NSAttributedString (Cocoa/GNUstep).\n\n\
-            ## 2. Virtualized Navigation Tree\n\
-            The sidebar uses `Tree::set_data_source`: branches load lazily on expand and evict \
-            descendants on collapse.\n\n\
+            ## 1. RichText Document & Inline Image Viewing\n\
+            Uses native RichText spans plus zero-dependency PNG/GIF/BMP/PPM decoders displayed \
+            inline with Save As and Open Externally actions.\n\n\
+            ## 2. Multi-Session Recursive Link-Graph Sidebar\n\
+            The sidebar uses `Tree::set_data_source`: each session holds its own history and \
+            lets you lazily expand outgoing links to arbitrary depth.\n\n\
             ## 3. Virtualized Links Table\n\
             The Links tab streams extracted links via `Table::set_data_source`.\n\n\
             ## 4. Interactive Canvas Site Map\n\
             Draws visited capsules as a node-link graph and handles clicks via `Canvas::on_mouse_down`.\n\n\
             => about:home Return Home\n\
-            => gopher://capsule.local/1/ Visit Local Gopher Hole\n"
+            => gopher://capsule.local/1/ Visit Local Gopher Hole\n\
+            => gemini://capsule.local/log.gmi Read Capsule Devlog\n"
                 .into(),
         )),
-        "gemini://capsule.local/log.gmi" => Some(build_page(
+        "gemini://capsule.local/log.gmi" => Some(build_text_page(
             url,
             DocKind::Gemtext,
             "# Capsule Devlog\n\n\
-            ## 2026-12-24 — Portable Canvas, RichText & Virtual Views\n\
-            * Hardened layout, core, GTK, Win32, and Cocoa backends.\n\
-            * Added O(1)-memory virtual tables (custom GtkTreeModel, LVS_OWNERDATA, NSTableViewDataSource).\n\
-            * Added lazy virtual trees with automatic collapse eviction.\n\
-            * Added portable 2D Canvas and RichText with hyperlink clicks.\n\n\
+            ## 2026-12-25 — Multi-Session Link Tree & Inline Images\n\
+            * Added retained multi-session sidebar with lazy recursive outgoing-link expansion.\n\
+            * Added Re-anchor Session action to re-root a session at the current page.\n\
+            * Added zero-dependency PNG, GIF, BMP, and PNM inline image viewers.\n\
+            * Added Save As, Open Externally, and system Web Browser hand-off.\n\n\
             => about:home Home\n\
-            => gemini://capsule.local/gemtext.gmi Gemtext Showcase\n"
+            => gemini://capsule.local/gemtext.gmi Gemtext Showcase\n\
+            => gopher://capsule.local/g/logo.gif View Gopher GIF Badge\n"
                 .into(),
         )),
-        "gopher://capsule.local/1/" => Some(build_page(
+        "gopher://capsule.local/1/" => Some(build_text_page(
             url,
             DocKind::Gophermap,
             "i==================================================\tfake\tcapsule.local\t70\r\n\
@@ -401,21 +738,25 @@ fn builtin_page(url: &str) -> Option<PageData> {
             i==================================================\tfake\tcapsule.local\t70\r\n\
             0Read README.txt\t/readme.txt\tcapsule.local\t70\r\n\
             1Browse /docs Directory\t/docs\tcapsule.local\t70\r\n\
+            gView Gopher Globe Badge (Inline GIF)\t/logo.gif\tcapsule.local\t70\r\n\
+            9Download Sample Binary File\t/sample.bin\tcapsule.local\t70\r\n\
             7Search Local Capsule (Type-7 Query)\t/search\tcapsule.local\t70\r\n\
+            hGopher Protocol on Wikipedia (Web)\tURL:https://en.wikipedia.org/wiki/Gopher_(protocol)\tcapsule.local\t70\r\n\
             hReturn to Gemini Start Capsule\tURL:about:home\tcapsule.local\t70\r\n\
             .\r\n"
                 .into(),
         )),
-        "gopher://capsule.local/1/docs" => Some(build_page(
+        "gopher://capsule.local/1/docs" => Some(build_text_page(
             url,
             DocKind::Gophermap,
             "i/docs — Plain-Text Technical Notes\tfake\tcapsule.local\t70\r\n\
             0RFC 1436 Quick Reference\t/docs/rfc1436.txt\tcapsule.local\t70\r\n\
+            gGopher Badge (Inline GIF)\t/logo.gif\tcapsule.local\t70\r\n\
             1Up to Root Menu\t/\tcapsule.local\t70\r\n\
             .\r\n"
                 .into(),
         )),
-        "gopher://capsule.local/0/readme.txt" => Some(build_page(
+        "gopher://capsule.local/0/readme.txt" => Some(build_text_page(
             url,
             DocKind::PlainText,
             "RUNGUI GOPHER HOLE README\n\
@@ -425,7 +766,7 @@ fn builtin_page(url: &str) -> Option<PageData> {
             Gopherspace phlogs and ASCII art.\n"
                 .into(),
         )),
-        "gopher://capsule.local/0/docs/rfc1436.txt" => Some(build_page(
+        "gopher://capsule.local/0/docs/rfc1436.txt" => Some(build_text_page(
             url,
             DocKind::PlainText,
             "RFC 1436 Gopher Item Types:\n\
@@ -433,24 +774,39 @@ fn builtin_page(url: &str) -> Option<PageData> {
               1 = Gopher submenu (directory)\n\
               3 = Error message\n\
               7 = Full-text search query\n\
+              9 = Binary file\n\
               g/I = GIF / Image file\n\
               h = HTML / URL link\n\
               i = Informational text line\n"
                 .into(),
         )),
         u if u.starts_with("gopher://capsule.local/7/search?") => {
-            let q = u.trim_start_matches("gopher://capsule.local/7/search?").to_lowercase();
+            let q = u
+                .trim_start_matches("gopher://capsule.local/7/search?")
+                .to_lowercase();
             let mut map = format!("iSearch results for '{q}':\tfake\tcapsule.local\t70\r\n");
             let catalog = [
                 ("0", "README.txt", "/readme.txt"),
                 ("0", "RFC 1436 Quick Reference", "/docs/rfc1436.txt"),
+                ("g", "Gopher Badge (GIF)", "/logo.gif"),
                 ("1", "Root Gopher Menu", "/"),
-                ("h", "Gemtext Formatting Showcase", "URL:gemini://capsule.local/gemtext.gmi"),
-                ("h", "Architecture Notes", "URL:gemini://capsule.local/architecture.gmi"),
+                (
+                    "h",
+                    "Gemtext Formatting Showcase",
+                    "URL:gemini://capsule.local/gemtext.gmi",
+                ),
+                (
+                    "h",
+                    "Architecture Notes",
+                    "URL:gemini://capsule.local/architecture.gmi",
+                ),
             ];
             let mut hits = 0;
             for (ty, name, sel) in catalog {
-                if q.is_empty() || name.to_lowercase().contains(&q) || sel.to_lowercase().contains(&q) {
+                if q.is_empty()
+                    || name.to_lowercase().contains(&q)
+                    || sel.to_lowercase().contains(&q)
+                {
                     map.push_str(&format!("{ty}{name}\t{sel}\tcapsule.local\t70\r\n"));
                     hits += 1;
                 }
@@ -459,7 +815,7 @@ fn builtin_page(url: &str) -> Option<PageData> {
                 map.push_str("3No matching items found.\tfake\tcapsule.local\t70\r\n");
             }
             map.push_str(".\r\n");
-            Some(build_page(u, DocKind::Gophermap, map))
+            Some(build_text_page(u, DocKind::Gophermap, map))
         }
         _ => None,
     }
