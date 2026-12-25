@@ -994,7 +994,7 @@ pub fn open_bytes_externally(url: &str, bytes: &[u8]) -> Result<PathBuf, String>
         h ^= u64::from(b);
         h = h.wrapping_mul(0x100000001b3);
     }
-    let path = std::env::temp_dir().join(format!("rungui-smollnet-{h:016x}.{ext}"));
+    let path = std::env::temp_dir().join(format!("rungui-smolnet-{h:016x}.{ext}"));
     std::fs::write(&path, bytes)
         .map_err(|e| format!("Could not write temp file {}: {e}", path.display()))?;
     spawn_external(&path.to_string_lossy())?;
@@ -1006,7 +1006,7 @@ fn builtin_page(url: &str) -> Option<PageData> {
         "about:home" | "gemini://capsule.local/" => Some(build_text_page(
             url,
             DocKind::Gemtext,
-            "# Smollnet — Gopher & Gemini Browser\n\n\
+            "# Smolnet — Gopher & Gemini Browser\n\n\
             Welcome to the rungui Gopher & Gemini browser example. Each top-level entry in the \
             sidebar is an independent retained session whose outgoing links can be expanded \
             recursively before navigating.\n\n\

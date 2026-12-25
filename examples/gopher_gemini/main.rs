@@ -399,8 +399,8 @@ fn paint_site_map(st: &mut BrowserState, p: &mut Painter, w: i32, h: i32) {
 }
 
 fn main() {
-    let app = App::new("Smollnet Browser").expect("init rungui");
-    let win = Window::new("Smollnet — Gopher & Gemini Browser");
+    let app = App::new("Smolnet Browser").expect("init rungui");
+    let win = Window::new("Smolnet — Gopher & Gemini Browser");
     win.set_size(1100, 720);
     win.set_min_size(740, 480);
 
@@ -554,7 +554,7 @@ fn main() {
         Rc::new(move || {
             let page = st.borrow_mut().current_page();
             let ext = img::guess_extension(&page.url, &page.raw_bytes);
-            let default_name = format!("smollnet-download.{ext}");
+            let default_name = format!("smolnet-download.{ext}");
             let Some(path) = FileDialog::new()
                 .title("Save Page / Media")
                 .file_name(&default_name)
