@@ -336,6 +336,8 @@ struct State {
     min_size: HashMap<WidgetId, NSSize>,
     /// ListBox/Table widgets in multi-select mode.
     multi: HashSet<WidgetId>,
+    /// Views were added or shown, or a window was first shown, since `refresh_tab_order` last ran.
+    tab_order_stale: bool,
     /// Windows inside `run_modal`, innermost last.
     modal: Vec<WidgetId>,
     target: Id,
@@ -1836,6 +1838,7 @@ impl Backend for Cocoa {
             if kind == Kind::Window {
                 // Window delegate notifications carry the window itself.
             }
+            s.tab_order_stale |= is_view_kind(kind);
             s.ents.insert(id, e);
         });
         Ok(())
@@ -2222,6 +2225,7 @@ impl Backend for Cocoa {
 
     fn a11y_changed(window: WidgetId) {
         let _q = Quiet::new();
+        refresh_tab_order();
         let Some(nodes) = crate::a11y::resolve(window) else {
             return;
         };
@@ -2243,6 +2247,24 @@ impl Backend for Cocoa {
                 vm!(target, "setAccessibilityHelp:", Id: ns(d));
             }
         }
+    }
+}
+
+/// AppKit works out a window's Tab order when it first shows the window. It leaves out views added
+/// later, and Tab then never gets out of the page of a tab view. Work it out again once new views
+/// are laid out (it follows their positions).
+fn refresh_tab_order() {
+    if !st(|s| std::mem::take(&mut s.tab_order_stale)) {
+        return;
+    }
+    let shown: Vec<Id> = st(|s| {
+        s.shown
+            .iter()
+            .filter_map(|w| s.ents.get(w).map(|e| e.obj))
+            .collect()
+    });
+    for w in shown {
+        vm!(w, "recalculateKeyViewLoop");
     }
 }
 
@@ -2398,6 +2420,9 @@ fn set_visible(id: WidgetId, e: &Entry, v: bool) {
         Kind::Window => {
             if v {
                 let first = st(|s| s.shown.insert(id));
+                if first {
+                    st(|s| s.tab_order_stale = true);
+                }
                 if first && !st(|s| s.placed.contains(&id)) {
                     vm!(e.obj, "center");
                 }
@@ -2419,7 +2444,12 @@ fn set_visible(id: WidgetId, e: &Entry, v: bool) {
             }
         }
         Kind::Page | Kind::MenuBar | Kind::PopupMenu => {}
-        _ => vm!(e.obj, "setHidden:", u8: b(!v)),
+        _ => {
+            vm!(e.obj, "setHidden:", u8: b(!v));
+            if v {
+                st(|s| s.tab_order_stale = true); // it had no place in the layout until now
+            }
+        }
     }
 }
 
