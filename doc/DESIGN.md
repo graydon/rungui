@@ -95,9 +95,9 @@ every backend can express.
 
 Backends copy the parts that matter onto the native controls in `a11y_changed` (debounced, once per
 dirty window): GTK sets the ATK name, description and role; Cocoa sets `accessibilityLabel` and
-`accessibilityHelp` (no roles); Win32 uses `IAccPropServices` MSAA annotations, and only on the HWNDs
-where oleacc's stock proxy is inadequate (explicit app overrides, tooltips, the sash,
-Page/GroupBox containers). Win32 deliberately does not push names that are just the widget's own
+`accessibilityHelp`, plus `accessibilityRole` for a role the app set; Win32 uses `IAccPropServices`
+MSAA annotations, and only on the HWNDs where oleacc's stock proxy is inadequate (explicit app
+overrides, tooltips, the sash, Page/GroupBox containers). Win32 deliberately does not push names that are just the widget's own
 text or the preceding Label: oleacc derives those itself. There is no AT-action path: assistive
 technology operates the native controls, which report ordinary user events to the app.
 

@@ -32,6 +32,7 @@
 #![allow(clippy::missing_safety_doc)]
 
 use super::*;
+use crate::a11y::A11yRole;
 use crate::core;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -1559,6 +1560,40 @@ fn new_menubar(target: Id, name: &str, with_edit: bool) -> (Id, Id) {
 
 pub struct Cocoa;
 
+/// The `NSAccessibilityRole` for a role the app set on a widget of this `kind`; `None` keeps AppKit's.
+fn ax_role(kind: Kind, role: A11yRole) -> Option<&'static str> {
+    use A11yRole as R;
+    Some(match role {
+        R::Pane | R::Group | R::TabPanel | R::Canvas => "AXGroup",
+        R::Label => "AXStaticText",
+        R::Link => "AXLink",
+        R::Image => "AXImage",
+        R::Button => "AXButton",
+        R::CheckBox => "AXCheckBox",
+        R::RadioButton => "AXRadioButton",
+        // (a password field differs from a text field in its subrole only)
+        R::TextInput | R::PasswordInput => "AXTextField",
+        R::MultilineTextInput | R::Document => "AXTextArea",
+        R::ComboBox => "AXPopUpButton",
+        // our list box is a one-column NSTableView, whose children only make sense in a table
+        R::ListBox if kind == Kind::ListBox => "AXTable",
+        R::ListBox => "AXList",
+        R::Slider => "AXSlider",
+        // the SpinBox's role lands on its text field; its stepper is an element of its own
+        R::SpinButton if kind == Kind::SpinBox => "AXTextField",
+        R::SpinButton => "AXIncrementor",
+        R::ProgressBar => "AXProgressIndicator",
+        R::TabList => "AXTabGroup",
+        R::MenuBar => "AXMenuBar",
+        R::Menu => "AXMenu",
+        R::MenuItem | R::MenuItemCheckBox => "AXMenuItem",
+        R::Table => "AXTable",
+        R::Tree => "AXOutline",
+        R::Splitter => "AXSplitter",
+        R::Window | R::Calendar => return None,
+    })
+}
+
 fn is_view_kind(k: Kind) -> bool {
     !matches!(
         k,
@@ -2241,6 +2276,16 @@ impl Backend for Cocoa {
             if responds(target, "setAccessibilityHelp:") {
                 let d = node.description.as_deref().unwrap_or("");
                 vm!(target, "setAccessibilityHelp:", Id: ns(d));
+            }
+            // AppKit's own roles are right for its own controls: only an app's choice is written
+            if node.role_explicit && is_view_kind(e.kind) && responds(target, "setAccessibilityRole:") {
+                if let Some(r) = ax_role(e.kind, node.role) {
+                    vm!(target, "setAccessibilityRole:", Id: ns(r));
+                    // a plain view is left out of the accessibility tree unless it asks to be in it
+                    if e.kind == Kind::Canvas {
+                        vm!(target, "setAccessibilityElement:", u8: 1);
+                    }
+                }
             }
         }
     }
