@@ -390,6 +390,33 @@ fn window_close_veto_and_quit() {
 }
 
 #[test]
+fn close_request_while_on_close_is_asking_is_ignored() {
+    init();
+    let win = Window::new("w");
+    let calls = Rc::new(Cell::new(0));
+    let allow = Rc::new(Cell::new(false));
+    let (c, a) = (calls.clone(), allow.clone());
+    win.on_close(move || {
+        c.set(c.get() + 1);
+        // a question is up, its loop runs, and the user asks to close the window again
+        mock::user_close(win.id());
+        mock::pump();
+        assert!(win.is_alive(), "closed without waiting for the answer");
+        a.get()
+    });
+    mock::user_close(win.id());
+    mock::pump();
+    assert!(win.is_alive(), "the app said no");
+    assert_eq!(calls.get(), 1);
+    // the next request asks again
+    allow.set(true);
+    mock::user_close(win.id());
+    mock::pump();
+    assert_eq!(calls.get(), 2);
+    assert!(!win.is_alive());
+}
+
+#[test]
 fn post_from_other_thread_runs_on_main() {
     init();
     let win = Window::new("w");
