@@ -5051,8 +5051,6 @@ fn append_rich_inner(id: WidgetId, h: HWND, spans: &[TextSpan]) {
         if span.text.is_empty() {
             continue;
         }
-        let end = CHARRANGE { cpMin: -1, cpMax: -1 };
-        send(h, EM_EXSETSEL, 0, &end as *const _ as isize);
         let st = &span.style;
         let mut cf: CHARFORMAT2W = unsafe { std::mem::zeroed() };
         cf.cbSize = std::mem::size_of::<CHARFORMAT2W>() as u32;
@@ -5095,18 +5093,29 @@ fn append_rich_inner(id: WidgetId, h: HWND, spans: &[TextSpan]) {
         for (d, u) in cf.szFaceName.iter_mut().zip(face.encode_utf16()) {
             *d = u;
         }
-        send(h, EM_SETCHARFORMAT, SCF_SELECTION, &cf as *const _ as isize);
         let normalized = span.text.replace("\r\n", "\r").replace('\n', "\r");
         let u16_len = normalized.encode_utf16().filter(|u| *u != 0).count() as u32;
         let wbuf = wide(&normalized);
+        let select = |a: i32, b: i32| {
+            let range = CHARRANGE { cpMin: a, cpMax: b };
+            send(h, EM_EXSETSEL, 0, &range as *const _ as isize);
+        };
+        select(-1, -1);
         send(h, EM_REPLACESEL, 0, wbuf.as_ptr() as isize);
-        with_w(id, |w| {
+        let range = with_w(id, |w| {
             let start = w.rich_len;
             w.rich_len = w.rich_len.saturating_add(u16_len);
             if let Some(url) = &st.link {
                 w.rich_links.push((start, w.rich_len, url.clone()));
             }
+            (start as i32, w.rich_len as i32)
         });
+        // Format the text once it is in: RichEdit drops a link's format if it is set at the caret first.
+        if let Some((start, end)) = range {
+            select(start, end);
+            send(h, EM_SETCHARFORMAT, SCF_SELECTION, &cf as *const _ as isize);
+            select(end, end);
+        }
     }
 }
 
@@ -5121,7 +5130,21 @@ fn on_rich_link(cid: WidgetId, l: LPARAM) {
     if en.msg != WM_LBUTTONUP {
         return;
     }
-    let pos = en.chrg.cpMin.max(0) as u32;
+    // `chrg` spans every link that touches this one, so look up the character under the mouse
+    let (first, last) = (en.chrg.cpMin, (en.chrg.cpMax - 1).max(en.chrg.cpMin));
+    let at = POINT {
+        x: i32::from(en.lParam as i16),
+        y: i32::from((en.lParam >> 16) as i16),
+    };
+    let h = en.nmhdr.hwndFrom;
+    let mut hit = send(h, EM_CHARFROMPOS, 0, &at as *const _ as isize) as i32;
+    // that is the nearest gap between characters: step back if it is the one after the mouse
+    let mut gap = POINT { x: 0, y: 0 };
+    send(h, EM_POSFROMCHAR, &mut gap as *mut _ as usize, hit as isize);
+    if gap.x > at.x || gap.y > at.y {
+        hit -= 1;
+    }
+    let pos = hit.clamp(first, last).max(0) as u32;
     let url = get(cid, |w| {
         w.rich_links
             .iter()

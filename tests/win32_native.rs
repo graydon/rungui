@@ -1288,3 +1288,49 @@ fn virtual_views_canvas_and_rich_text() {
     });
     assert!(log.borrow().iter().any(|s| s.starts_with("md:")));
 }
+
+#[test]
+fn rich_text_link_clicks_report_the_link_under_the_mouse() {
+    const EM_POSFROMCHAR: u32 = 0x00D6;
+    const WM_MOUSEMOVE: u32 = 0x0200;
+    const WM_LBUTTONDOWN: u32 = 0x0201;
+    const WM_LBUTTONUP: u32 = 0x0202;
+    let app = new_app("t_rich_links");
+    let win = Window::new("Links");
+    let rt = RichText::new(win);
+    let link = |text: &str, url: &str| {
+        let style = TextStyle {
+            link: Some(url.into()),
+            ..Default::default()
+        };
+        TextSpan::styled(text, style)
+    };
+    // the last two touch, so RichEdit reports them as one range
+    rt.set_spans(&[
+        TextSpan::styled("Hi ", TextStyle::default()),
+        link("Alpha", "a"),
+        TextSpan::styled(" and ", TextStyle::default()),
+        link("Gamma", "g"),
+        link("Delta", "d"),
+    ]);
+    let log: Log = Rc::default();
+    let l = log.clone();
+    rt.on_link(move |url| l.borrow_mut().push(url.into()));
+    win.set_size(400, 200);
+    win.show();
+    App::update();
+    let h = hwnd(rt.native_handle());
+    in_loop(app, move || unsafe {
+        // the middle of the first and last letter of each link
+        for ch in [3, 7, 13, 17, 18, 22] {
+            let (mut a, mut b) = ([0i32; 2], [0i32; 2]);
+            SendMessageW(h, EM_POSFROMCHAR, a.as_mut_ptr() as usize, ch);
+            SendMessageW(h, EM_POSFROMCHAR, b.as_mut_ptr() as usize, ch + 1);
+            let at = make_lparam(((a[0] + b[0]) / 2) as usize, (a[1] + 6) as usize);
+            SendMessageW(h, WM_MOUSEMOVE, 0, at);
+            SendMessageW(h, WM_LBUTTONDOWN, 1, at);
+            SendMessageW(h, WM_LBUTTONUP, 0, at);
+        }
+    });
+    assert_eq!(*log.borrow(), ["a", "a", "g", "g", "d", "d"]);
+}

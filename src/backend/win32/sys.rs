@@ -927,6 +927,8 @@ pub const FF_SWISS: u32 = 0x20;
 pub const EM_SCROLLCARET: u32 = 0x00B7;
 pub const ES_READONLY: u32 = 0x0800;
 pub const EM_REPLACESEL: u32 = 0x00C2;
+pub const EM_POSFROMCHAR: u32 = 0x00D6;
+pub const EM_CHARFROMPOS: u32 = 0x00D7;
 pub const EM_EXLIMITTEXT: u32 = 0x0435;
 pub const EM_EXSETSEL: u32 = 0x0437;
 pub const EM_SETBKGNDCOLOR: u32 = 0x0443;
@@ -971,7 +973,9 @@ pub struct CHARRANGE {
     pub cpMax: i32,
 }
 
-#[repr(C)]
+/// richedit.h packs its structures to 4 bytes: `chrg` directly follows `lParam` at an offset that is
+/// not a multiple of 8.
+#[repr(C, packed(4))]
 pub struct ENLINK {
     pub nmhdr: NMHDR,
     pub msg: u32,
@@ -979,6 +983,11 @@ pub struct ENLINK {
     pub lParam: LPARAM,
     pub chrg: CHARRANGE,
 }
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<ENLINK>() == 52);
+    assert!(std::mem::offset_of!(ENLINK, chrg) == 44);
+};
 
 #[repr(C)]
 pub struct CHARFORMAT2W {
