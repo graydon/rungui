@@ -291,14 +291,18 @@ pub fn popup_menu(menu: WidgetId, parent_window: Option<WidgetId>, at: Option<(i
 
 /// Backend entry point: the user asked to close window `id` (title-bar X, Alt-F4, Cmd-W...).
 /// The backend must veto the native close; the core destroys the window on the next loop turn
-/// if the app's `on_close` handler allows it (default: allow).
+/// if the app's `on_close` handler allows it (default: allow). A request that arrives while the
+/// handler is still deciding about an earlier one is ignored.
 pub fn close_requested(id: WidgetId) {
-    let cb = with(|r| {
-        r.nodes
-            .get_mut(&id)
-            .and_then(|n| n.window_mut()?.on_close.take())
+    let asked = with(|r| {
+        let w = r.nodes.get_mut(&id)?.window_mut()?;
+        if std::mem::replace(&mut w.closing, true) {
+            return None;
+        }
+        Some(w.on_close.take())
     })
     .flatten();
+    let Some(cb) = asked else { return };
     let mut allow = true;
     if let Some(mut cb) = cb {
         guarded(|| allow = cb());
@@ -310,6 +314,11 @@ pub fn close_requested(id: WidgetId) {
             }
         });
     }
+    with(|r| {
+        if let Some(w) = r.nodes.get_mut(&id).and_then(|n| n.window_mut()) {
+            w.closing = false;
+        }
+    });
     if allow && is_alive(id) {
         post(move || destroy(id));
     }

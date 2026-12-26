@@ -443,6 +443,8 @@ pub struct WindowData {
     /// Last requested (`set_position`) or reported (`Event::Moved`) screen position.
     pub position: Option<(i32, i32)>,
     pub on_close: Option<Box<dyn FnMut() -> bool>>,
+    /// `on_close` is running (it may be showing a question, whose loop delivers more requests).
+    pub closing: bool,
 }
 
 pub struct CheckData {
@@ -524,6 +526,7 @@ impl NodeData {
                 resizable: true,
                 position: None,
                 on_close: None,
+                closing: false,
             })),
             Kind::Tabs => NodeData::Tabs(None),
             Kind::CheckBox | Kind::RadioButton => NodeData::Check(CheckData {
