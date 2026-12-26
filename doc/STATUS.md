@@ -14,7 +14,7 @@ Last updated: 2026-12-24, after auditing core & backends and adding virtualized 
 | Hosted and emulated modes | `--features emulate-mac` (clang + GNUstep), `--features mock` (headless), Win32 via mingw-w64 and, on x86_64 Linux, run under wine (`cargo run-win`, `cargo test-win`). |
 | Cross-compile | `x86_64-pc-windows-gnu` builds and links. `*-apple-darwin` is type-checked only. |
 | Devcontainer scaffolding | `.devcontainer/`, `scripts/setup-devcontainer.sh`, `scripts/check-all.sh`, `scripts/wine-runner.sh`, `.cargo/config.toml` aliases. |
-| a11y | Native controls are exposed by each platform; the core computes names/descriptions/roles (`a11y::resolve`, tested on mock) and each backend copies them onto the native controls. Win32 relies on the stock MSAA proxies plus `IAccPropServices` overrides (`win32/a11y.rs`, checked with MSAA and UIA clients; no UIA provider). GTK sets ATK name/description and (unverified) role overrides. macOS sets AppKit labels/help only. No accessibility crate is used. |
+| a11y | Native controls are exposed by each platform; the core computes names/descriptions/roles (`a11y::resolve`, tested on mock) and each backend copies them onto the native controls. Win32 relies on the stock MSAA proxies plus `IAccPropServices` overrides (`win32/a11y.rs`, checked with MSAA and UIA clients; no UIA provider). GTK sets ATK name/description and (unverified) role overrides. macOS sets AppKit labels/help, and the role when the app set one. No accessibility crate is used. |
 | Unicode | UTF-8 in Rust. UTF-16 on Win32, NSString on Cocoa, UTF-8 on GTK. Accents, CJK, emoji and Hebrew were typed on GTK in the smoke test. |
 | Native handles | `native_handle()` returns the `GtkWidget*`, `HWND` or `NSView*`. |
 | Simplicity and no panics | `Copy` id handles, stale handles are inert, borrows never held across callbacks. Fuzz, reference-model and re-entrancy tests run on the mock backend. |
@@ -100,7 +100,7 @@ exists. All widgets are implemented on GTK, Win32 and Cocoa.
 - **macOS:** run on real macOS. Audited by reading, not run: `objc_msgSend_stret` (x86_64
   only), exact-type msgSend transmutes, BOOL/NSInteger sizes, common-modes timers, file dialogs,
   the macOS popup-menu path, sash cursor rects, `setFrameTopLeftPoint:` flipping. Accessibility
-  is AppKit labels/help only, and the sash has no native a11y role/value.
+  is AppKit labels/help and app-set roles only, and the sash has no native a11y role/value.
 - **GNUstep quirks (not fixable here):** CJK glyphs render as `?` (font), menus appear as a
   separate window, the first click on an unfocused window only activates it.
 - **GTK:** label mnemonics not applied (the core has no label-to-target link); ATK role overrides
